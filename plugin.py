@@ -49,7 +49,7 @@ class StripePlugin(BasePlugin):
                         <div class="zenshop-dynamic-widget w-full my-4" data-widget="plugin-widget" data-zenshop-widget="plugin-widget" data-plugin="stripe" data-widget-id="stripe_button_widget">
                             <button type="button" data-gateway="stripe" class="w-full py-3.5 bg-[#635BFF] text-white font-black text-sm hover:bg-[#7A73FF] shadow-lg shadow-[#635BFF]/20 flex items-center justify-center gap-2 rounded-md transition-all active:scale-[0.98]">
                                 <i class="ti ti-credit-card text-xl"></i>
-                                <span>Paga con Carta (Stripe)</span>
+                                <span>Pay with Card (Stripe)</span>
                             </button>
                         </div>
                     """,
