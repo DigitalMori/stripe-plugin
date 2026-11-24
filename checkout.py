@@ -1,0 +1,212 @@
+"""Stripe Checkout use cases: start a hosted payment session, confirm it, place the order.
+
+Security invariants (mirroring PayPal):
+- every session belongs to the authenticated user who started it and can never be claimed by another;
+- the amount is computed server-side from the cart; the customer's currency is only a request that
+  the presentment policy honours with a server-side ECB rate, and the result is snapshotted;
+- only a complete, paid session whose amount and currency match the snapshot creates an order
+  (``reconciliation``), at most once (``StripeOrderFinalizer``), whether confirm or webhook wins;
+- simulated sessions exist only when Stripe is not configured and simulation is allowed (DEBUG);
+- provider error details are logged, never returned to the client.
+"""
+
+import logging
+import time
+import uuid
+from typing import Any, Callable, Dict, Optional, Protocol
+
+from app.core.delivery_methods import DeliveryMethod
+from app.core.exceptions import AuthenticationFailedError, BusinessRuleViolationError, DomainValidationError
+from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_unit_amount
+from app.plugins.stripe.errors import StripeCheckoutError, StripeSessionForbiddenError
+from app.plugins.stripe.finalizer import SIMULATED_PAYMENT_PREFIX, StripeOrderFinalizer
+from app.plugins.stripe.models import StripeCheckoutSessionORM
+from app.plugins.stripe.reconciliation import verify_paid_session
+from app.plugins.stripe.repository import StripeSessionRepository
+from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripeSessionRequest
+from app.schemas.user import UserInternal
+from app.services.checkout import CheckoutQuote
+from app.services.checkout.payment_session import SHIPPING_FIELDS
+from app.services.currency.presentment import ChargeQuote
+
+logger = logging.getLogger(__name__)
+
+SIMULATED_SESSION_PREFIX = "sim_cs_"
+PAYMENT_METHOD_LABELS = {"card": "Stripe", "google_pay": "Google Pay (Stripe)"}
+
+
+class ICheckoutQuoter(Protocol):
+    def quote(
+        self, items: Any, discount_codes: Any = None, user_id: Optional[int] = None,
+        delivery_method: DeliveryMethod = DeliveryMethod.SHIPPING,
+    ) -> CheckoutQuote: ...
+
+
+class IChargeQuoter(Protocol):
+    def charge(self, base_amount: Any, requested: Optional[str], accepted: Any = None, decimals: Any = None) -> ChargeQuote: ...
+
+
+class StripeCheckoutService:
+    def __init__(
+        self,
+        client: StripeClient,
+        sessions: StripeSessionRepository,
+        quoter: ICheckoutQuoter,
+        charges: IChargeQuoter,
+        finalizer: StripeOrderFinalizer,
+        store_name: str,
+        allow_simulation: bool,
+        clock: Callable[[], float] = time.time,
+    ):
+        self._client = client
+        self._sessions = sessions
+        self._quoter = quoter
+        self._charges = charges
+        self._finalizer = finalizer
+        self._store_name = store_name or "ZenShop"
+        self._allow_simulation = allow_simulation
+        self._clock = clock
+
+    # ---- create ------------------------------------------------------------------
+
+    def create_session(
+        self, request: CreateStripeSessionRequest, user: UserInternal, success_url: str, cancel_url: str,
+    ) -> Dict[str, Any]:
+        if not user or not user.id:
+            raise AuthenticationFailedError("Authentication required to start a card payment.")
+        quote = self._quoter.quote(
+            request.items, request.discount_codes, user_id=user.id,
+            delivery_method=DeliveryMethod.coerce(request.delivery_method),
+        )
+        charge = self._charges.charge(quote.total, request.currency, None, STRIPE_DECIMALS)
+        if stripe_unit_amount(charge.amount, charge.currency) <= 0:
+            raise StripeCheckoutError("The order total must be greater than zero to pay by card.")
+
+        session_id, checkout_url, simulated = self._start_provider_session(charge, request, user, success_url, cancel_url)
+        self._sessions.add(StripeCheckoutSessionORM(
+            session_id=session_id,
+            user_id=user.id,
+            amount=float(charge.amount),
+            currency=charge.currency,
+            base_amount=float(charge.base_amount),
+            base_currency=charge.base_currency,
+            exchange_rate=float(charge.exchange_rate),
+            payment_method=PAYMENT_METHOD_LABELS[request.wallet],
+            status="CREATED",
+            cart_items=[line.snapshot() for line in quote.lines],
+            shipping_info=request.model_dump(mode="json", include=set(SHIPPING_FIELDS)),
+            discount_codes=request.discount_codes or [],
+            customer_notes=request.customer_notes,
+        ))
+        self._sessions.commit()
+        return {
+            "session_id": session_id,
+            "url": checkout_url,
+            "is_simulated": simulated,
+            "environment": "simulation" if simulated else self._client.environment,
+            **charge.as_dict(),
+        }
+
+    def _start_provider_session(
+        self, charge: ChargeQuote, request: CreateStripeSessionRequest, user: UserInternal, success_url: str, cancel_url: str,
+    ):
+        if not self._client.is_configured:
+            if not self._allow_simulation:
+                raise StripeCheckoutError("Card payments are not configured in the current environment.")
+            return f"{SIMULATED_SESSION_PREFIX}{uuid.uuid4().hex}", None, True
+        params: Dict[str, Any] = {
+            "mode": "payment",
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "client_reference_id": str(user.id),
+            "customer_email": getattr(user, "email", None) or request.shipping_email,
+            "line_items": [{
+                "quantity": 1,
+                "price_data": {
+                    "currency": charge.currency.lower(),
+                    "unit_amount": stripe_unit_amount(charge.amount, charge.currency),
+                    "product_data": {"name": f"{self._store_name} order"},
+                },
+            }],
+            "metadata": {
+                "zenshop_user_id": user.id,
+                "base_amount": str(charge.base_amount),
+                "base_currency": charge.base_currency,
+                "exchange_rate": str(charge.exchange_rate),
+                "wallet": request.wallet,
+            },
+            "payment_intent_data": {"metadata": {"zenshop_user_id": user.id}},
+        }
+        try:
+            data = self._client.create_checkout_session(params, idempotency_key=uuid.uuid4().hex)
+        except StripeAPIError as exc:
+            logger.error("Stripe session creation failed: %s (status: %s, details: %s)", exc, exc.status_code, exc.details)
+            if (exc.details or {}).get("code") == "amount_too_small":
+                raise StripeCheckoutError("The order total is below the minimum amount accepted for card payments.")
+            raise StripeCheckoutError("Unable to start the card payment. Please try again later.")
+        if not data.get("id") or not data.get("url"):
+            raise StripeCheckoutError("Invalid response from the payment provider.")
+        return data["id"], data["url"], False
+
+    # ---- confirm -----------------------------------------------------------------
+
+    def confirm_session(self, request: ConfirmStripeSessionRequest, user: UserInternal) -> Dict[str, Any]:
+        if not user or not user.id:
+            raise AuthenticationFailedError("Authentication required to complete the order.")
+        tx = self._authorized_session(request.session_id, user)
+        already_completed = bool(tx.order_id)
+
+        if not tx.payment_intent_id:
+            simulated = (
+                not self._client.is_configured and self._allow_simulation
+                and tx.session_id.startswith(SIMULATED_SESSION_PREFIX)
+            )
+            if simulated:
+                self._revalidate(tx, user)
+                payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
+            else:
+                payment_intent = verify_paid_session(self._retrieve(tx.session_id), tx)
+            tx = self._finalizer.record_payment(tx, payment_intent)
+
+        order = self._finalizer.finalize_paid_session(tx, user)
+        simulated = tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX)
+        result = {
+            "success": True,
+            "order_number": order.order_number,
+            "order_id": order.id,
+            "transaction_id": tx.payment_intent_id,
+            "payment_method": tx.payment_method,
+            "amount": tx.amount,
+            "currency": tx.currency,
+            "environment": "simulation" if simulated else self._client.environment,
+            "is_simulated": simulated,
+        }
+        if already_completed:
+            result["idempotent"] = True
+        return result
+
+    def _revalidate(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> None:
+        """Simulated sessions charge nothing: re-check stock/discounts as a real capture would."""
+        from types import SimpleNamespace
+        items = [SimpleNamespace(product_id=i["product_id"], variant_id=i.get("variant_id"),
+                                 size_value=i.get("size_value"), quantity=i["quantity"]) for i in tx.cart_items or []]
+        try:
+            self._quoter.quote(items, tx.discount_codes or None, user_id=user.id,
+                               delivery_method=DeliveryMethod.coerce((tx.shipping_info or {}).get("delivery_method")))
+        except (DomainValidationError, BusinessRuleViolationError) as exc:
+            raise StripeCheckoutError(str(exc)) from exc
+
+    def _authorized_session(self, session_id: str, user: UserInternal) -> StripeCheckoutSessionORM:
+        tx = self._sessions.get_by_session_id(session_id)
+        if not tx:
+            raise StripeCheckoutError("Card payment session not found.")
+        if tx.user_id is None or tx.user_id != user.id:
+            raise StripeSessionForbiddenError("Unauthorized access: the payment session belongs to another user.")
+        return tx
+
+    def _retrieve(self, session_id: str) -> Dict[str, Any]:
+        try:
+            return self._client.retrieve_checkout_session(session_id)
+        except StripeAPIError as exc:
+            logger.error("Stripe session lookup failed for %s: %s (status: %s)", session_id, exc, exc.status_code)
+            raise StripeCheckoutError("Unable to verify the card payment. Please try again.")

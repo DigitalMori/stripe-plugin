@@ -4,17 +4,32 @@ from fastapi import APIRouter
 from sqlalchemy.orm import Session
 from app.core.payment_methods import PaymentMethodRule
 from app.core.plugins import BasePlugin
+from app.plugins.stripe.models import StripeCheckoutSessionORM
+from app.plugins.stripe.router import router as stripe_api_router
 
 
 class StripePlugin(BasePlugin):
-    """Stripe integration plugin providing a Stripe checkout widget."""
+    """Stripe Checkout integration: hosted card payments, plus Google Pay / Apple Pay wallets."""
 
     id = "stripe"
     name = "Stripe Payments"
-    version = "1.0.0"
-    description = "Integrates Stripe payment widget for the storefront."
+    version = "2.0.0"
+    description = "Stripe Checkout for cards, Google Pay and Apple Pay, charged in the customer's currency."
     author = "ZenShop Team"
     provides_payment_method = True
+
+    def get_models(self) -> List[Any]:
+        return [StripeCheckoutSessionORM]
+
+    def get_api_router(self) -> Optional[APIRouter]:
+        """Expose Stripe REST API endpoints under /api/v1/plugins/stripe."""
+        return stripe_api_router
+
+    def get_storefront_scripts(self) -> List[str]:
+        return ["stripe/templates/checkout_return.jinja2"]
+
+    def get_storefront_hooks(self) -> Dict[str, List[str]]:
+        return {"storefront_scripts": ["stripe/templates/checkout_return.jinja2"]}
 
     def get_extra_settings_schema(self) -> List[Dict[str, Any]]:
         return [
@@ -31,7 +46,14 @@ class StripePlugin(BasePlugin):
                 "type": "text",
                 "default": "",
                 "description": N_("Enter your Stripe Secret Key (sk_test_... or sk_live_...)."),
-            }
+            },
+            {
+                "key": "stripe_webhook_secret",
+                "label": N_("Stripe Webhook Signing Secret"),
+                "type": "text",
+                "default": "",
+                "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded and checkout.session.expired."),
+            },
         ]
 
     def get_custom_layout_widgets(self) -> List[Dict[str, Any]]:

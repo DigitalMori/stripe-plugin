@@ -1,0 +1,42 @@
+                // Handle the return from Stripe Checkout (cards, Google Pay, Apple Pay)
+                (async function checkStripeCheckoutReturn() {
+                    const params = new URLSearchParams(window.location.search);
+                    const sessionId = params.get('session_id');
+                    if (!params.get('stripe_return') || !sessionId) return;
+
+                    window.history.replaceState({}, document.title, window.location.pathname);
+                    if (typeof showStorefrontToast === 'function') {
+                        showStorefrontToast({{ _('Confirming the card payment...') | tojson }}, true);
+                    }
+
+                    const customerToken = (document.cookie.match(/(?:^|;\s*)zenshop_customer_token=([^;]+)/) || [])[1];
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (customerToken) {
+                        headers['Authorization'] = `Bearer ${customerToken}`;
+                    }
+
+                    try {
+                        const res = await fetch('/api/v1/plugins/stripe/confirm', {
+                            method: 'POST',
+                            headers: headers,
+                            credentials: 'same-origin',
+                            body: JSON.stringify({ session_id: sessionId }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) {
+                            const message = typeof translateApiError === 'function' ? translateApiError(data.detail) : data.detail;
+                            throw new Error(message || {{ _('Error while confirming the card payment.') | tojson }});
+                        }
+                        localStorage.removeItem('zenshop_cart');
+                        localStorage.removeItem('zenshop_discount_codes');
+                        window.dispatchEvent(new Event('zenshop:cart-updated'));
+                        if (typeof showStorefrontToast === 'function') {
+                            showStorefrontToast(`${data.payment_method || 'Stripe'}: {{ _('Order') | tojson }} ${data.order_number} {{ _('paid and confirmed successfully!') | tojson }}`, true);
+                        }
+                        setTimeout(() => { window.location.href = '/profile'; }, 1500);
+                    } catch (err) {
+                        if (typeof showStorefrontToast === 'function') {
+                            showStorefrontToast(err.message || {{ _('Error while confirming the card payment.') | tojson }}, false);
+                        }
+                    }
+                })();

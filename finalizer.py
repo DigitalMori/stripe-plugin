@@ -1,0 +1,126 @@
+"""Turns a paid Stripe Checkout Session into exactly one ZenShop order (shared by confirm and webhook).
+
+Invariants (same as PayPal):
+- the session row is locked while the order is created and an existing order (linked to the session
+  or carrying the same PaymentIntent as payment reference) is reused, so a webhook racing the
+  browser confirmation never creates a second order;
+- order lines and the charge come exclusively from the snapshot taken when the session started.
+"""
+
+import logging
+from typing import Any, Callable, Optional, Protocol
+
+from app.plugins.stripe.errors import StripeCheckoutError
+from app.plugins.stripe.models import StripeCheckoutSessionORM
+from app.schemas.order import CreateOrderPayload
+from app.schemas.user import UserInternal
+from app.services.checkout.payment_session import (
+    base_amount_of,
+    delivery_fields,
+    order_charge_of,
+    order_items_from_snapshot,
+)
+
+logger = logging.getLogger(__name__)
+
+STATUS_PAID = "PAID"            # money taken by Stripe, ZenShop order not yet created
+STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is set)
+SIMULATED_PAYMENT_PREFIX = "sim_pi_"
+AMOUNT_TOLERANCE = 0.01
+
+
+class IOrderPlacement(Protocol):
+    """The part of the order controller a payment plugin needs (ISP)."""
+
+    def create_order(self, payload: CreateOrderPayload, current_user: UserInternal, trusted_payment: bool = False) -> Any: ...
+    def update_status(self, order_id: int, new_status: str, current_user: Optional[UserInternal] = None) -> Any: ...
+
+
+class ISessionStore(Protocol):
+    def lock(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM: ...
+    def commit(self) -> None: ...
+
+
+class StripeOrderFinalizer:
+    def __init__(
+        self,
+        sessions: ISessionStore,
+        orders: IOrderPlacement,
+        order_lookup: Callable[[int], Optional[Any]],
+        order_by_payment_reference: Callable[[str], Optional[Any]],
+        environment: str,
+    ):
+        self._sessions = sessions
+        self._orders = orders
+        self._order_lookup = order_lookup
+        self._order_by_payment_reference = order_by_payment_reference
+        self._environment = environment
+
+    def record_payment(self, tx: StripeCheckoutSessionORM, payment_intent_id: str) -> StripeCheckoutSessionORM:
+        """Durably note that Stripe took the money, before any order is created."""
+        tx = self._sessions.lock(tx)
+        if tx.status != STATUS_COMPLETED:
+            tx.status = STATUS_PAID
+            tx.payment_intent_id = payment_intent_id
+        self._sessions.commit()
+        return tx
+
+    def finalize_paid_session(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> Any:
+        """Return the order of a paid session, creating it at most once."""
+        tx = self._sessions.lock(tx)
+        if not tx.payment_intent_id:
+            raise StripeCheckoutError("The card payment has not been completed.")
+        existing = self._existing_order(tx)
+        if existing is not None:
+            self._complete(tx, existing.id)
+            return existing
+        order = self._place_order(tx, user)
+        self._complete(tx, order.id)
+        return order
+
+    def _existing_order(self, tx: StripeCheckoutSessionORM) -> Optional[Any]:
+        if tx.order_id:
+            order = self._order_lookup(tx.order_id)
+            if order is not None:
+                return order
+        return self._order_by_payment_reference(tx.payment_intent_id)
+
+    def _complete(self, tx: StripeCheckoutSessionORM, order_id: int) -> None:
+        tx.status = STATUS_COMPLETED
+        tx.order_id = order_id
+        self._sessions.commit()
+
+    def _place_order(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> Any:
+        payload = self._order_payload(tx)
+        try:
+            new_order = self._orders.create_order(payload=payload, current_user=user, trusted_payment=True)
+            # SECURITY: processing only when the order total matches what was paid (base currency).
+            order_total = float(getattr(new_order, "total_amount", 0.0) or 0.0)
+            if abs(order_total - base_amount_of(tx)) <= AMOUNT_TOLERANCE:
+                self._orders.update_status(order_id=new_order.id, new_status="processing", current_user=user)
+            else:
+                logger.error(
+                    "Stripe session %s: paid %s %s (base %s %s) but order %s totals %s. Order left pending for manual review.",
+                    tx.session_id, tx.amount, tx.currency, tx.base_amount, tx.base_currency, new_order.order_number, order_total,
+                )
+        except Exception as exc:
+            logger.error("Internal order registration failed after Stripe payment %s: %s", tx.payment_intent_id, exc, exc_info=True)
+            tx.status = "REFUND_PENDING"
+            self._sessions.commit()
+            raise StripeCheckoutError("An error occurred while recording the order.")
+        return new_order
+
+    def _order_payload(self, tx: StripeCheckoutSessionORM) -> CreateOrderPayload:
+        if not tx.cart_items:
+            raise StripeCheckoutError("No items linked to the Stripe payment.")
+        simulated = tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX)
+        prefix = "[Simulation]" if simulated else f"[Stripe PaymentIntent: {tx.payment_intent_id} ({self._environment.upper()})]"
+        return CreateOrderPayload(
+            items=order_items_from_snapshot(tx.cart_items),
+            **delivery_fields(tx.shipping_info),
+            payment_method=tx.payment_method or "Stripe",
+            payment_reference=tx.payment_intent_id,
+            discount_codes=tx.discount_codes or None,
+            customer_notes=f"{prefix} {tx.customer_notes or ''}".strip(),
+            charge=order_charge_of(tx),
+        )
