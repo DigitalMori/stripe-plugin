@@ -1,0 +1,15 @@
+{
+  "Stripe Public Key": "Chiave Pubblica Stripe",
+  "Enter your Stripe Publishable Key (pk_test_... or pk_live_...).": "Inserisci la tua chiave pubblicabile Stripe (pk_test_... o pk_live_...).",
+  "Stripe Secret Key": "Chiave Segreta Stripe",
+  "Enter your Stripe Secret Key (sk_test_... or sk_live_...).": "Inserisci la tua chiave segreta Stripe (sk_test_... o sk_live_...).",
+  "Stripe Webhook Signing Secret": "Secret di firma del webhook Stripe",
+  "Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded and checkout.session.expired.": "Secret di firma (whsec_...) dell'endpoint /api/v1/plugins/stripe/webhook, in ascolto degli eventi checkout.session.completed, checkout.session.async_payment_succeeded e checkout.session.expired.",
+  "Stripe Checkout Button": "Pulsante Checkout Stripe",
+  "Displays a Stripe checkout button": "Mostra un pulsante di checkout Stripe",
+  "Stripe Button": "Pulsante Stripe",
+  "Confirming the card payment...": "Conferma del pagamento con carta in corso...",
+  "Error while confirming the card payment.": "Errore durante la conferma del pagamento con carta.",
+  "Order": "Ordine",
+  "paid and confirmed successfully!": "pagato e confermato con successo!"
+}
