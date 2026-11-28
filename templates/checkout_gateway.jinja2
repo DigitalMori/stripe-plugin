@@ -1,0 +1,58 @@
+                // Registers the Stripe Checkout flow with the storefront checkout (core hook: CheckoutGatewayProvider).
+                // window.ZenShopStripeCheckout.start(ctx, {wallet, label}) is shared with wallet plugins (e.g. Google Pay)
+                // that charge through Stripe Checkout.
+                window.ZenShopStripeCheckout = {
+                    async start(ctx, { wallet, label }) {
+                        ctx.toast({{ _('Redirecting to the secure payment page...') | tojson }}, true);
+                        try {
+                            const created = await fetch('/api/v1/plugins/stripe/create-session', {
+                                method: 'POST', headers: ctx.headers, credentials: 'same-origin',
+                                body: JSON.stringify({
+                                    items: ctx.items,
+                                    ...ctx.common,
+                                    currency: ctx.currency,
+                                    wallet,
+                                    success_path: '/checkout',
+                                    cancel_path: '/checkout',
+                                }),
+                            });
+                            if (created.status === 404) {
+                                throw new Error({{ _('Card and Google Pay payments require the Stripe plugin to be enabled.') | tojson }});
+                            }
+                            const session = await created.json();
+                            if (!created.ok) {
+                                throw new Error(ctx.translateApiError(session.detail) || {{ _('Error starting the card payment.') | tojson }});
+                            }
+                            if (session.url) {
+                                window.location.href = session.url;
+                                return true;
+                            }
+                            if (session.is_simulated) {
+                                const confirmed = await fetch('/api/v1/plugins/stripe/confirm', {
+                                    method: 'POST', headers: ctx.headers, credentials: 'same-origin',
+                                    body: JSON.stringify({ session_id: session.session_id }),
+                                });
+                                const result = await confirmed.json();
+                                if (!confirmed.ok) {
+                                    throw new Error(ctx.translateApiError(result.detail) || {{ _('Error while confirming the card payment.') | tojson }});
+                                }
+                                localStorage.removeItem('zenshop_cart');
+                                localStorage.removeItem('zenshop_discount_codes');
+                                window.dispatchEvent(new Event('zenshop:cart-updated'));
+                                ctx.toast(`${label} (${ {{ _('Simulation') | tojson }} }): {{ _('Order') | tojson }} ${result.order_number} {{ _('confirmed successfully!') | tojson }}`, true);
+                                setTimeout(() => { window.location.href = '/profile'; }, 1200);
+                                return true;
+                            }
+                            throw new Error({{ _('Error starting the card payment.') | tojson }});
+                        } catch (err) {
+                            ctx.toast(err.message || {{ _('Error starting the card payment.') | tojson }}, false);
+                            ctx.restoreButton();
+                            return true;
+                        }
+                    },
+                };
+                (window.ZenShopCheckoutQueue = window.ZenShopCheckoutQueue || []).push({
+                    id: 'stripe',
+                    name: 'Stripe',
+                    start: (ctx) => window.ZenShopStripeCheckout.start(ctx, { wallet: 'card', label: 'Stripe' }),
+                });

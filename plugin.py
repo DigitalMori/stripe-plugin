@@ -1,5 +1,8 @@
-from app.core.i18n import N_
+import html
+from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+from app.core.i18n import N_, _
 from fastapi import APIRouter
 from sqlalchemy.orm import Session
 from app.core.payment_methods import PaymentMethodRule
@@ -7,13 +10,17 @@ from app.core.plugins import BasePlugin
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.router import router as stripe_api_router
 
+_CHECKOUT_BUTTON_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "checkout_button.html"
+# Checkout flow registration (shared with wallet plugins such as Google Pay) and the return callback.
+_STOREFRONT_SCRIPTS = ["stripe/templates/checkout_gateway.jinja2", "stripe/templates/checkout_return.jinja2"]
+
 
 class StripePlugin(BasePlugin):
     """Stripe Checkout integration: hosted card payments, plus Google Pay / Apple Pay wallets."""
 
     id = "stripe"
     name = "Stripe Payments"
-    version = "2.0.0"
+    version = "2.1.0"
     description = "Stripe Checkout for cards, Google Pay and Apple Pay, charged in the customer's currency."
     author = "ZenShop Team"
     provides_payment_method = True
@@ -25,11 +32,21 @@ class StripePlugin(BasePlugin):
         """Expose Stripe REST API endpoints under /api/v1/plugins/stripe."""
         return stripe_api_router
 
+    def get_checkout_gateway(self) -> Dict[str, Any]:
+        """The card button of the storefront checkout (the client flow is registered by checkout_gateway.jinja2)."""
+        button = _CHECKOUT_BUTTON_TEMPLATE_PATH.read_text(encoding="utf-8") if _CHECKOUT_BUTTON_TEMPLATE_PATH.exists() else ""
+        return {
+            "id": self.id,
+            "name": "Stripe",
+            "slot": "primary",
+            "button_html": button.replace("{label}", html.escape(_("Pay with Card (Stripe)"))),
+        }
+
     def get_storefront_scripts(self) -> List[str]:
-        return ["stripe/templates/checkout_return.jinja2"]
+        return list(_STOREFRONT_SCRIPTS)
 
     def get_storefront_hooks(self) -> Dict[str, List[str]]:
-        return {"storefront_scripts": ["stripe/templates/checkout_return.jinja2"]}
+        return {"storefront_scripts": list(_STOREFRONT_SCRIPTS)}
 
     def get_extra_settings_schema(self) -> List[Dict[str, Any]]:
         return [

@@ -11,5 +11,11 @@
   "Confirming the card payment...": "Conferma del pagamento con carta in corso...",
   "Error while confirming the card payment.": "Errore durante la conferma del pagamento con carta.",
   "Order": "Ordine",
-  "paid and confirmed successfully!": "pagato e confermato con successo!"
+  "paid and confirmed successfully!": "pagato e confermato con successo!",
+  "Pay with Card (Stripe)": "Paga con carta (Stripe)",
+  "Redirecting to the secure payment page...": "Reindirizzamento alla pagina di pagamento sicura...",
+  "Card and Google Pay payments require the Stripe plugin to be enabled.": "I pagamenti con carta e Google Pay richiedono il plugin Stripe attivo.",
+  "Error starting the card payment.": "Errore durante l'avvio del pagamento con carta.",
+  "Simulation": "Simulazione",
+  "confirmed successfully!": "confermato con successo!"
 }
