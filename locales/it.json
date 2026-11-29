@@ -17,5 +17,7 @@
   "Card and Google Pay payments require the Stripe plugin to be enabled.": "I pagamenti con carta e Google Pay richiedono il plugin Stripe attivo.",
   "Error starting the card payment.": "Errore durante l'avvio del pagamento con carta.",
   "Simulation": "Simulazione",
-  "confirmed successfully!": "confermato con successo!"
+  "confirmed successfully!": "confermato con successo!",
+  "The card payment could not be completed.": "Il pagamento con carta non è stato completato.",
+  "Unable to load the secure payment check.": "Impossibile caricare la verifica di sicurezza del pagamento."
 }

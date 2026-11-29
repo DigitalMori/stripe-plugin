@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import httpx
+from urllib.parse import urlencode
 
 from app.core.currencies import get_currency
 
@@ -117,7 +118,14 @@ class StripeClient:
             headers["Idempotency-Key"] = idempotency_key
         try:
             with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
-                response = client.request(method, f"{self._api_base}{path}", headers=headers, data=_flatten(form or {}) or None)
+                # Encoded here: httpx >= 0.28 takes a list of pairs passed as ``data`` for a byte stream.
+                pairs = _flatten(form or {})
+                if pairs:
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                response = client.request(
+                    method, f"{self._api_base}{path}", headers=headers,
+                    content=urlencode(pairs).encode("ascii") if pairs else None,
+                )
         except Exception as exc:
             raise StripeAPIError(f"Network error while calling Stripe: {exc}")
         try:
@@ -139,6 +147,13 @@ class StripeClient:
     def retrieve_checkout_session(self, session_id: str) -> Dict[str, Any]:
         from urllib.parse import quote
         return self._request("GET", f"/checkout/sessions/{quote(session_id, safe='')}")
+
+    def create_payment_intent(self, params: Mapping[str, Any], idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        return self._request("POST", "/payment_intents", params, idempotency_key=idempotency_key)
+
+    def retrieve_payment_intent(self, payment_intent_id: str) -> Dict[str, Any]:
+        from urllib.parse import quote
+        return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}")
 
     def create_refund(self, payment_intent: str, amount_units: Optional[int] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"payment_intent": payment_intent}

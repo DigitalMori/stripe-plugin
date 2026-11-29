@@ -1,0 +1,23 @@
+                // Browser side of wallet payments charged by Stripe (core contract: app.core.wallets, "token" flow).
+                // When the payment returns "requires_action", the wallet plugin (e.g. Google Pay) calls
+                // ZenShopWalletProcessors.stripe.handleAction(action): Stripe.js runs 3-D Secure, then the wallet confirms.
+                window.ZenShopWalletProcessors = window.ZenShopWalletProcessors || {};
+                window.ZenShopWalletProcessors.stripe = {
+                    async handleAction(action) {
+                        if (!action || action.type !== 'stripe_next_action' || !action.client_secret) {
+                            throw new Error({{ _('The card payment could not be completed.') | tojson }});
+                        }
+                        if (!window.Stripe) {
+                            await new Promise((resolve, reject) => {
+                                const script = document.createElement('script');
+                                script.src = 'https://js.stripe.com/v3/';
+                                script.onload = resolve;
+                                script.onerror = () => reject(new Error({{ _('Unable to load the secure payment check.') | tojson }}));
+                                document.head.appendChild(script);
+                            });
+                        }
+                        const stripe = window.Stripe(action.publishable_key);
+                        const { error } = await stripe.handleNextAction({ clientSecret: action.client_secret });
+                        if (error) throw new Error(error.message || {{ _('The card payment could not be completed.') | tojson }});
+                    },
+                };

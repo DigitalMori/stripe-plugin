@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional
 from app.plugins.stripe.client import StripeClient
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.finalizer import StripeOrderFinalizer
-from app.plugins.stripe.reconciliation import verify_paid_session
+from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
 from app.schemas.user import UserInternal
 
@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
+INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
 
 
 class StripeWebhookHandler:
@@ -38,6 +39,8 @@ class StripeWebhookHandler:
             self._settle(session)
         elif event_type == EXPIRED_EVENT:
             self._expire(session)
+        elif event_type == INTENT_SUCCEEDED:
+            self._settle_intent(session)
         return {"status": "success", "event_type": event_type}
 
     def _settle(self, session: Dict[str, Any]) -> None:
@@ -63,6 +66,26 @@ class StripeWebhookHandler:
             self._finalizer.finalize_paid_session(tx, user)
         except StripeCheckoutError:
             logger.error("Stripe session %s paid but the order could not be created yet.", tx.session_id)
+
+    def _settle_intent(self, intent: Dict[str, Any]) -> None:
+        """A wallet PaymentIntent succeeded (e.g. after 3-D Secure, even if the browser never came back)."""
+        tx = self._sessions.get_by_session_id(str(intent.get("id") or ""))
+        if tx is None or tx.order_id:
+            return  # a Checkout Session's intent (settled by its session events) or already settled
+        try:
+            payment_intent = verify_paid_intent(intent, tx)
+        except StripeCheckoutError:
+            logger.error("Stripe webhook rejected for PaymentIntent %s: payment does not match the snapshot.", tx.session_id)
+            return
+        tx = self._finalizer.record_payment(tx, payment_intent)
+        user = self._user_loader(tx.user_id) if tx.user_id else None
+        if user is None:
+            logger.error("Stripe PaymentIntent %s paid but its owner cannot be resolved; order left for manual review.", tx.session_id)
+            return
+        try:
+            self._finalizer.finalize_paid_session(tx, user)
+        except StripeCheckoutError:
+            logger.error("Stripe PaymentIntent %s paid but the order could not be created yet.", tx.session_id)
 
     def _expire(self, session: Dict[str, Any]) -> None:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))

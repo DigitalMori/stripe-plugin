@@ -1,0 +1,184 @@
+"""Stripe as a wallet processor (``app.core.wallets.IWalletProcessor``): charges Google Pay tokens.
+
+Google Pay tokenizes the card for the ``stripe`` gateway with the store's publishable key; the token is a
+Stripe Token (``tok_...``). It becomes the card of a PaymentIntent confirmed on the server for the amount
+priced by the core (never the client's). 3-D Secure, when the bank asks for it, is completed in the browser
+with Stripe.js (``handleNextAction``) and then confirmed here. The order is placed by the plugin's finalizer,
+exactly once per PaymentIntent; the ``payment_intent.succeeded`` webhook settles it if the browser never
+comes back.
+
+To verify in Stripe's test mode before production: the token -> PaymentIntent path
+(``payment_method_data[card][token]``) is the one described for the Google Pay API direct integration.
+"""
+
+import json
+import logging
+import uuid
+from typing import Any, Dict, Optional
+
+from app.core.wallets import FAILED, GOOGLE_PAY, REQUIRES_ACTION, SUCCEEDED, WalletContext, WalletResult
+from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_exponent, stripe_unit_amount
+from app.plugins.stripe.errors import StripeCheckoutError
+from app.plugins.stripe.finalizer import SIMULATED_PAYMENT_PREFIX, StripeOrderFinalizer
+from app.plugins.stripe.models import StripeCheckoutSessionORM
+from app.plugins.stripe.reconciliation import verify_paid_intent
+from app.plugins.stripe.repository import StripeSessionRepository
+from app.services.checkout.payment_session import SHIPPING_FIELDS
+
+logger = logging.getLogger(__name__)
+
+GOOGLE_PAY_STRIPE_VERSION = "2018-10-31"  # value Google documents for the "stripe" gateway
+SIMULATED_INTENT_PREFIX = "sim_pi_"
+WALLET_LABELS = {GOOGLE_PAY: "Google Pay (Stripe)"}
+
+
+def token_id(token: str) -> str:
+    """The ``tok_...`` id inside the Google Pay token (a JSON Stripe Token); raises on anything else."""
+    try:
+        data = json.loads(token)
+    except (TypeError, ValueError):
+        data = {"id": token}
+    value = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value.startswith("tok_") or len(value) > 255:
+        raise StripeCheckoutError("The wallet returned an invalid payment token.")
+    return value
+
+
+class StripeWalletProcessor:
+    processor_id = "stripe"
+    display_name = "Stripe"
+
+    def __init__(self, client: StripeClient, allow_simulation: bool = False):
+        self._client = client
+        self._simulate = not client.is_configured and allow_simulation
+
+    def supports(self, wallet: str) -> bool:
+        return wallet == GOOGLE_PAY
+
+    # ---- browser configuration -----------------------------------------------------
+    def _charge(self, request: Any, ctx: WalletContext):
+        quote = ctx.quote(request)
+        charge = ctx.charges.charge(quote.total, getattr(request, "currency", None), None, STRIPE_DECIMALS)
+        if stripe_unit_amount(charge.amount, charge.currency) <= 0:
+            raise StripeCheckoutError("The order total must be greater than zero to pay by card.")
+        return quote, charge
+
+    def client_config(self, wallet: str, request: Any, ctx: WalletContext) -> Dict[str, Any]:
+        _quote, charge = self._charge(request, ctx)
+        return {
+            "tokenization": {
+                "type": "PAYMENT_GATEWAY",
+                "parameters": {
+                    "gateway": "stripe",
+                    "stripe:version": GOOGLE_PAY_STRIPE_VERSION,
+                    "stripe:publishableKey": self._client.publishable_key,
+                },
+            },
+            "amount": f"{charge.amount:.{stripe_exponent(charge.currency)}f}",
+            "currency": charge.currency,
+            "country_code": ctx.store_country,
+            "publishable_key": self._client.publishable_key,
+            "simulated": self._simulate,
+            "flow": "token",
+        }
+
+    # ---- payment ---------------------------------------------------------------------
+    def start(self, wallet: str, token: str, request: Any, ctx: WalletContext) -> WalletResult:
+        quote, charge = self._charge(request, ctx)
+        sessions = StripeSessionRepository(ctx.session)
+        if self._simulate:
+            intent = {"id": f"{SIMULATED_INTENT_PREFIX}{uuid.uuid4().hex}", "status": "succeeded"}
+        else:
+            intent = self._create_intent(token_id(token), charge, ctx, wallet)
+        tx = sessions.add(StripeCheckoutSessionORM(
+            session_id=intent["id"], user_id=ctx.user.id,
+            amount=float(charge.amount), currency=charge.currency,
+            base_amount=float(charge.base_amount), base_currency=charge.base_currency,
+            exchange_rate=float(charge.exchange_rate), payment_method=WALLET_LABELS.get(wallet, "Stripe"),
+            status="CREATED", cart_items=[line.snapshot() for line in quote.lines],
+            shipping_info=request.model_dump(mode="json", include=set(SHIPPING_FIELDS)),
+            discount_codes=getattr(request, "discount_codes", None) or [],
+            customer_notes=getattr(request, "customer_notes", None),
+        ))
+        sessions.commit()
+        return self._outcome(intent, tx, ctx)
+
+    def confirm(self, wallet: str, reference: str, ctx: WalletContext) -> WalletResult:
+        sessions = StripeSessionRepository(ctx.session)
+        tx = sessions.get_by_session_id(reference)
+        if tx is None or tx.user_id != ctx.user.id:
+            raise StripeCheckoutError("Card payment session not found.")
+        if tx.order_id:
+            return WalletResult(SUCCEEDED, reference=reference, order_id=tx.order_id,
+                                order_number=getattr(tx.order, "order_number", None))
+        return self._outcome(self._retrieve(reference), tx, ctx)
+
+    # ---- helpers ------------------------------------------------------------------
+    def _create_intent(self, card_token: str, charge: Any, ctx: WalletContext, wallet: str) -> Dict[str, Any]:
+        params = {
+            "amount": stripe_unit_amount(charge.amount, charge.currency),
+            "currency": charge.currency.lower(),
+            "payment_method_types": ["card"],
+            "payment_method_data": {"type": "card", "card": {"token": card_token}},
+            "confirm": "true",
+            "use_stripe_sdk": "true",  # 3-D Secure, when required, is completed with Stripe.js
+            "description": f"{ctx.store_name} order",
+            "metadata": {
+                "zenshop_user_id": ctx.user.id, "wallet": wallet,
+                "base_amount": str(charge.base_amount), "base_currency": charge.base_currency,
+                "exchange_rate": str(charge.exchange_rate),
+            },
+        }
+        try:
+            return self._client.create_payment_intent(params, idempotency_key=uuid.uuid4().hex)
+        except StripeAPIError as exc:
+            logger.warning("Stripe wallet payment refused: %s (status %s)", exc, exc.status_code)
+            decline = (exc.details or {}).get("message") if exc.status_code == 402 else None
+            raise StripeCheckoutError(decline or "Unable to complete the payment. Please try another card.")
+
+    def _retrieve(self, intent_id: str) -> Dict[str, Any]:
+        if intent_id.startswith(SIMULATED_INTENT_PREFIX):
+            return {"id": intent_id, "status": "succeeded"}
+        try:
+            return self._client.retrieve_payment_intent(intent_id)
+        except StripeAPIError as exc:
+            logger.error("Stripe PaymentIntent lookup failed for %s: %s", intent_id, exc)
+            raise StripeCheckoutError("Unable to verify the card payment. Please try again.")
+
+    def _outcome(self, intent: Dict[str, Any], tx: StripeCheckoutSessionORM, ctx: WalletContext) -> WalletResult:
+        status = intent.get("status")
+        if status == "requires_action":
+            return WalletResult(REQUIRES_ACTION, reference=tx.session_id, client_action={
+                "type": "stripe_next_action", "client_secret": intent.get("client_secret"),
+                "publishable_key": self._client.publishable_key,
+            })
+        if status != "succeeded":
+            return WalletResult(FAILED, reference=tx.session_id, message="The payment was not completed.")
+        if tx.session_id.startswith(SIMULATED_INTENT_PREFIX):
+            payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
+        else:
+            payment_intent = verify_paid_intent(intent, tx)
+        finalizer = self._finalizer(ctx)
+        tx = finalizer.record_payment(tx, payment_intent)
+        order = finalizer.finalize_paid_session(tx, ctx.user)
+        return WalletResult(SUCCEEDED, reference=tx.session_id, order_id=order.id, order_number=order.order_number)
+
+    def _finalizer(self, ctx: WalletContext) -> StripeOrderFinalizer:
+        from app.core.collaborators import order_repository_for
+
+        orders = order_repository_for(ctx.session)
+        return StripeOrderFinalizer(
+            sessions=StripeSessionRepository(ctx.session), orders=ctx.orders, order_lookup=orders.get,
+            order_by_payment_reference=orders.find_by_payment_reference, environment=self._client.environment,
+        )
+
+
+def stripe_wallet_processor(settings: Dict[str, Any], allow_simulation: bool) -> Optional[StripeWalletProcessor]:
+    """The processor for the decrypted store ``settings``; None while Stripe is not configured (outside simulation)."""
+    client = StripeClient(
+        secret_key=str(settings.get("stripe_secret_key") or ""),
+        publishable_key=str(settings.get("stripe_public_key") or ""),
+    )
+    if not client.is_configured and not allow_simulation:
+        return None
+    return StripeWalletProcessor(client, allow_simulation=allow_simulation)

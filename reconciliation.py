@@ -39,3 +39,20 @@ def verify_paid_session(session: Dict[str, Any], tx: Any) -> str:
     if not payment_intent:
         raise StripeCheckoutError("Invalid response from the payment provider.")
     return str(payment_intent)
+
+
+def verify_paid_intent(intent: Dict[str, Any], tx: Any) -> str:
+    """Return the PaymentIntent id when ``intent`` (wallet payments) pays the snapshot ``tx``; raise otherwise."""
+    reference = getattr(tx, "session_id", "?")
+    if intent.get("id") != tx.session_id:
+        logger.error("Stripe PaymentIntent id mismatch for %s: got %s", reference, intent.get("id"))
+        raise StripeCheckoutError("Invalid response from the payment provider.")
+    if intent.get("status") != "succeeded":
+        raise StripeCheckoutError("The card payment has not been completed.")
+    if (intent.get("currency") or "").upper() != (tx.currency or "").upper():
+        logger.error("Currency mismatch for Stripe PaymentIntent %s", reference)
+        raise StripeCheckoutError("Currency reconciliation failed: the currency does not match the expected order.")
+    if intent.get("amount_received", intent.get("amount")) != stripe_unit_amount(tx.amount, tx.currency):
+        logger.error("Amount mismatch for Stripe PaymentIntent %s", reference)
+        raise StripeCheckoutError("Amount reconciliation failed: the paid amount does not match the expected order.")
+    return intent["id"]

@@ -12,7 +12,11 @@ from app.plugins.stripe.router import router as stripe_api_router
 
 _CHECKOUT_BUTTON_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "checkout_button.html"
 # Checkout flow registration (shared with wallet plugins such as Google Pay) and the return callback.
-_STOREFRONT_SCRIPTS = ["stripe/templates/checkout_gateway.jinja2", "stripe/templates/checkout_return.jinja2"]
+# Stripe.js step of wallet payments (3-D Secure): ZenShopWalletActions.stripe(action).
+_STOREFRONT_SCRIPTS = [
+    "stripe/templates/checkout_gateway.jinja2", "stripe/templates/checkout_return.jinja2",
+    "stripe/templates/wallet_action.jinja2",
+]
 
 
 class StripePlugin(BasePlugin):
@@ -20,10 +24,24 @@ class StripePlugin(BasePlugin):
 
     id = "stripe"
     name = "Stripe Payments"
-    version = "2.2.0"
-    description = "Stripe Checkout for cards, Google Pay and Apple Pay, charged in the customer's currency."
+    version = "2.3.0"
+    description = "Stripe Checkout for cards and wallets, charged in the customer's currency; processes Google Pay tokens for the Google Pay plugin."
     author = "ZenShop Team"
     provides_payment_method = True
+
+    def get_wallet_processor(self, settings: Dict[str, Any]) -> Optional[Any]:
+        """Charges Google Pay tokens (core contract ``app.core.wallets``); None until Stripe is configured."""
+        from app.core.config import settings as app_settings
+        from app.plugins.stripe.wallet import stripe_wallet_processor
+        return stripe_wallet_processor(settings, allow_simulation=bool(app_settings.DEBUG))
+
+    def get_storefront_csp_sources(self) -> Dict[str, List[str]]:
+        """Stripe.js, loaded only for the 3-D Secure step of a wallet payment."""
+        return {
+            "script-src": ["https://js.stripe.com"],
+            "frame-src": ["https://js.stripe.com", "https://hooks.stripe.com"],
+            "connect-src": ["https://api.stripe.com"],
+        }
 
     def get_models(self) -> List[Any]:
         return [StripeCheckoutSessionORM]
