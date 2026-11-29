@@ -147,6 +147,19 @@ def test_stripe_session_charges_customer_currency():
     assert result["url"].startswith("https://checkout.stripe.com") and result["currency"] == "USD"
 
 
+def test_stripe_session_quotes_and_keeps_the_vat_countries():
+    """The countries decide the VAT (OSS, exports): the quote charged and the order placed must use them."""
+    svc, client, sessions, _ = _stripe()
+    request = _session_request(shipping_country="de", billing_country="FR", billing_same_as_shipping=False)
+    svc.create_session(request, SimpleNamespace(id=7, email=None), "s", "c")
+    kwargs = svc._quoter.quote.call_args.kwargs
+    assert (kwargs["shipping_country"], kwargs["billing_country"]) == ("DE", "FR")
+    info = sessions.add.call_args[0][0].shipping_info
+    assert (info["shipping_country"], info["billing_country"]) == ("DE", "FR")
+    with pytest.raises(ValueError):
+        _session_request(shipping_country="Germany")
+
+
 def test_stripe_zero_decimal_currency_session():
     svc, client, *_ = _stripe()
     svc.create_session(_session_request(currency="JPY", wallet="card"), SimpleNamespace(id=7, email=None), "s", "c")

@@ -39,6 +39,7 @@ class ICheckoutQuoter(Protocol):
     def quote(
         self, items: Any, discount_codes: Any = None, user_id: Optional[int] = None,
         delivery_method: DeliveryMethod = DeliveryMethod.SHIPPING,
+        shipping_country: Optional[str] = None, billing_country: Optional[str] = None,
     ) -> CheckoutQuote: ...
 
 
@@ -74,9 +75,12 @@ class StripeCheckoutService:
     ) -> Dict[str, Any]:
         if not user or not user.id:
             raise AuthenticationFailedError("Authentication required to start a card payment.")
+        # The countries decide where the sale is taxed (OSS, exports): the charged amount must be the
+        # same VAT-inclusive total that order placement computes, or the order is held for review.
         quote = self._quoter.quote(
             request.items, request.discount_codes, user_id=user.id,
             delivery_method=DeliveryMethod.coerce(request.delivery_method),
+            shipping_country=request.shipping_country, billing_country=request.billing_country,
         )
         charge = self._charges.charge(quote.total, request.currency, None, STRIPE_DECIMALS)
         if stripe_unit_amount(charge.amount, charge.currency) <= 0:

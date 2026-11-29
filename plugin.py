@@ -20,7 +20,7 @@ class StripePlugin(BasePlugin):
 
     id = "stripe"
     name = "Stripe Payments"
-    version = "2.1.0"
+    version = "2.2.0"
     description = "Stripe Checkout for cards, Google Pay and Apple Pay, charged in the customer's currency."
     author = "ZenShop Team"
     provides_payment_method = True
