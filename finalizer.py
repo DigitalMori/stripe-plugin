@@ -30,6 +30,8 @@ STATUS_EXPIRED = "EXPIRED"
 STATUS_REFUND_PENDING = "REFUND_PENDING"
 STATUS_REFUNDED = "REFUNDED"
 TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED})
+# Order statuses whose goods have not left the store yet: a refund/dispute can still stop fulfilment.
+UNFULFILLED_ORDER_STATUSES = frozenset({"pending", "processing"})
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"
 AMOUNT_TOLERANCE = Decimal("0.01")
 
@@ -73,6 +75,13 @@ class StripeOrderFinalizer:
         tx = self._sessions.lock(tx)
         if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
+        if tx.payment_intent_id and tx.payment_intent_id != payment_intent_id:
+            # A session settles exactly one PaymentIntent: never re-point it to another payment.
+            logger.critical(
+                "Stripe session %s already records PaymentIntent %s; refusing to replace it with %s.",
+                tx.session_id, tx.payment_intent_id, payment_intent_id,
+            )
+            raise StripeCheckoutError("Invalid response from the payment provider.")
         if tx.status != STATUS_COMPLETED:
             tx.status = STATUS_PAID
             tx.payment_intent_id = payment_intent_id
@@ -103,7 +112,67 @@ class StripeOrderFinalizer:
             order = self._order_lookup(tx.order_id)
             if order is not None:
                 return order
-        return self._order_by_payment_reference(tx.payment_intent_id)
+        return self._owned_order_by_reference(tx)
+
+    def _owned_order_by_reference(self, tx: StripeCheckoutSessionORM) -> Optional[Any]:
+        """The order carrying this PaymentIntent, only if it belongs to the session's owner."""
+        order = self._order_by_payment_reference(tx.payment_intent_id)
+        if order is None:
+            return None
+        owner = getattr(order, "user_id", None)
+        if owner is not None and owner != tx.user_id:
+            logger.critical(
+                "Order %s carries Stripe PaymentIntent %s but belongs to user %s, not to session owner %s. Manual review required.",
+                getattr(order, "order_number", getattr(order, "id", "?")), tx.payment_intent_id, owner, tx.user_id,
+            )
+            raise StripeCheckoutError("An error occurred while recording the order.")
+        return order
+
+    # ---- after-payment events (refunds and disputes made outside the checkout) -------
+
+    def payment_refunded(self, tx: StripeCheckoutSessionORM, fully: bool) -> None:
+        """Stripe returned money of a session: stop fulfilment of its order when nothing shipped yet."""
+        tx = self._sessions.lock(tx)
+        if not fully:
+            logger.critical(
+                "Stripe PaymentIntent %s (session %s, order %s) was partially refunded outside ZenShop. Manual review required.",
+                tx.payment_intent_id, tx.session_id, tx.order_id,
+            )
+            self._sessions.commit()
+            return
+        tx.status = STATUS_REFUNDED
+        self._sessions.commit()
+        self._hold_order(tx, "cancelled", "fully refunded")
+
+    def payment_disputed(self, tx: StripeCheckoutSessionORM) -> None:
+        """A chargeback was opened: put an unshipped order back to pending until the dispute is resolved."""
+        tx = self._sessions.lock(tx)
+        self._sessions.commit()
+        self._hold_order(tx, "pending", "disputed (chargeback)")
+
+    def _hold_order(self, tx: StripeCheckoutSessionORM, new_status: str, reason: str) -> None:
+        order = self._order_lookup(tx.order_id) if tx.order_id else None
+        if order is None:
+            logger.critical("Stripe PaymentIntent %s (session %s) was %s; no ZenShop order is linked.", tx.payment_intent_id, tx.session_id, reason)
+            return
+        label = getattr(order, "order_number", order.id)
+        current = str(getattr(order, "status", "") or "").lower()
+        if current not in UNFULFILLED_ORDER_STATUSES:
+            logger.critical(
+                "Stripe PaymentIntent %s was %s but order %s is already '%s'. Manual review required.",
+                tx.payment_intent_id, reason, label, current,
+            )
+            return
+        if current != new_status:
+            try:
+                self._orders.update_status(order_id=order.id, new_status=new_status)
+            except Exception as exc:
+                logger.critical(
+                    "Stripe PaymentIntent %s was %s; moving order %s to '%s' FAILED: %s. Manual review required.",
+                    tx.payment_intent_id, reason, label, new_status, exc, exc_info=True,
+                )
+                return
+        logger.critical("Stripe PaymentIntent %s was %s: order %s set to '%s'.", tx.payment_intent_id, reason, label, new_status)
 
     def _complete(self, tx: StripeCheckoutSessionORM, order_id: int) -> None:
         tx.status = STATUS_COMPLETED
@@ -122,7 +191,7 @@ class StripeOrderFinalizer:
             if callable(rollback):
                 rollback()
             tx = self._sessions.lock(tx)
-            committed = self._order_by_payment_reference(tx.payment_intent_id)
+            committed = self._owned_order_by_reference(tx)
             if committed is not None:
                 logger.warning(
                     "Order %s was committed for Stripe payment %s despite the error; keeping it, no refund issued.",

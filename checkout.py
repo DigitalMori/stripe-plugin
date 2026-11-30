@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 
 SIMULATED_SESSION_PREFIX = "sim_cs_"
 PAYMENT_METHOD_LABELS = {"card": "Stripe", "google_pay": "Google Pay (Stripe)"}
+IDEMPOTENCY_BUCKET_SECONDS = 30
+# Stripe's default is 24 h: the server-side price, ECB rate and stock check would be honoured for a day.
+# Stripe accepts 30 min to 24 h; one hour leaves time for 3-D Secure and bank redirects.
+SESSION_LIFETIME_SECONDS = 3600
 
 
 def _is_valid_checkout_url(url: Any) -> bool:
@@ -157,10 +161,14 @@ class StripeCheckoutService:
             if not self._allow_simulation:
                 raise StripeCheckoutError("Card payments are not configured in the current environment.")
             return f"{SIMULATED_SESSION_PREFIX}{uuid.uuid4().hex}", None, True
+        bucket = int(self._clock() // IDEMPOTENCY_BUCKET_SECONDS)
+        # Derived from the bucket, not the clock, so an idempotent retry sends identical parameters.
+        expires_at = (bucket + 1) * IDEMPOTENCY_BUCKET_SECONDS + SESSION_LIFETIME_SECONDS
         params: Dict[str, Any] = {
             "mode": "payment",
             "success_url": success_url,
             "cancel_url": cancel_url,
+            "expires_at": expires_at,
             "client_reference_id": str(user.id),
             "customer_email": getattr(user, "email", None) or request.shipping_email,
             "line_items": [{
@@ -192,7 +200,7 @@ class StripeCheckoutService:
             "wallet": request.wallet,
             "success_url": success_url,
             "cancel_url": cancel_url,
-            "bucket": int(self._clock() // 30),
+            "bucket": bucket,
         }, sort_keys=True)
         idempotency_key = hashlib.sha256(idempotency_payload.encode()).hexdigest()
         try:

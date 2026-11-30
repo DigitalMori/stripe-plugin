@@ -13,8 +13,10 @@ from app.plugins.stripe.models import StripeCheckoutSessionORM
 
 logger = logging.getLogger(__name__)
 
-# Checkout Sessions expire within 24 hours: an unpaid snapshot older than this only holds PII.
+# Checkout Sessions expire within 24 hours: past this, an unpaid snapshot only holds PII, and a settled
+# one duplicates what its order already stores. PAID / REFUND_PENDING keep it: they still need recovery.
 PII_RETENTION = timedelta(days=30)
+REDACTABLE_STATUSES = ("CREATED", "EXPIRED", "COMPLETED", "REFUNDED")
 PII_REDACTION_INTERVAL_SECONDS = 3600
 _last_redaction = 0.0
 _redaction_lock = threading.Lock()
@@ -27,6 +29,16 @@ class StripeSessionRepository:
     def get_by_session_id(self, session_id: str) -> Optional[StripeCheckoutSessionORM]:
         return self.db.query(StripeCheckoutSessionORM).filter(StripeCheckoutSessionORM.session_id == session_id).first()
 
+    def get_by_payment_intent(self, payment_intent_id: str) -> Optional[StripeCheckoutSessionORM]:
+        """The session settled by ``payment_intent_id`` (wallet sessions use the PaymentIntent as session id)."""
+        if not payment_intent_id:
+            return None
+        return (
+            self.db.query(StripeCheckoutSessionORM)
+            .filter(StripeCheckoutSessionORM.payment_intent_id == payment_intent_id)
+            .first()
+        ) or self.get_by_session_id(payment_intent_id)
+
     def lock(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM:
         """Re-read the session under a row lock (SELECT ... FOR UPDATE) until the next commit."""
         return (
@@ -38,11 +50,11 @@ class StripeSessionRepository:
         )
 
     def redact_stale_pii(self, cutoff: datetime) -> int:
-        """Anonymize PII on abandoned/expired checkout sessions older than ``cutoff``."""
+        """Anonymize PII on unpaid or settled checkout sessions older than ``cutoff``."""
         updated = (
             self.db.query(StripeCheckoutSessionORM)
             .filter(
-                StripeCheckoutSessionORM.status.in_(("CREATED", "EXPIRED")),
+                StripeCheckoutSessionORM.status.in_(REDACTABLE_STATUSES),
                 StripeCheckoutSessionORM.created_at < cutoff,
             )
             .update({"shipping_info": {}, "customer_notes": None}, synchronize_session=False)

@@ -94,6 +94,8 @@ def _flatten(data: Mapping[str, Any], prefix: str = "") -> List[Tuple[str, str]]
 
 
 _SAFE_ERROR_FIELDS = ("type", "code", "param", "decline_code")
+_EXPAND_SESSION_CHARGE = urlencode([("expand[]", "payment_intent.latest_charge")])
+_EXPAND_INTENT_CHARGE = urlencode([("expand[]", "latest_charge")])
 
 
 def sanitize_stripe_error(details: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -180,15 +182,19 @@ class StripeClient:
         return self._request("POST", "/checkout/sessions", params, idempotency_key=idempotency_key)
 
     def retrieve_checkout_session(self, session_id: str) -> Dict[str, Any]:
+        """The session with its PaymentIntent and latest charge expanded (refunds and disputes are visible)."""
         from urllib.parse import quote
-        return self._request("GET", f"/checkout/sessions/{quote(session_id, safe='')}")
+        return self._request(
+            "GET", f"/checkout/sessions/{quote(session_id, safe='')}?{_EXPAND_SESSION_CHARGE}",
+        )
 
     def create_payment_intent(self, params: Mapping[str, Any], idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         return self._request("POST", "/payment_intents", params, idempotency_key=idempotency_key)
 
     def retrieve_payment_intent(self, payment_intent_id: str) -> Dict[str, Any]:
+        """The PaymentIntent with its latest charge expanded (refunds and disputes are visible)."""
         from urllib.parse import quote
-        return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}")
+        return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}?{_EXPAND_INTENT_CHARGE}")
 
     def cancel_payment_intent(self, payment_intent_id: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         from urllib.parse import quote
