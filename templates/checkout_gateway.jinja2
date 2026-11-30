@@ -12,6 +12,7 @@
                                     ...ctx.common,
                                     currency: ctx.currency,
                                     wallet,
+                                    locale: document.documentElement.lang || undefined,
                                     success_path: '/checkout',
                                     cancel_path: '/checkout',
                                 }),

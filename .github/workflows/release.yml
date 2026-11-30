@@ -127,8 +127,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=$(printf '%s plugin for ZenShop, version %s.\n\nInstall it from the ZenShop Workshop, or copy this repository to `app/plugins/%s` of a ZenShop checkout. Licensed under AGPL-3.0.' \
-            "$PLUGIN_PACKAGE" "$VERSION" "$PLUGIN_PACKAGE")
+          notes=$(printf '%s plugin for ZenShop, version %s.\n\nInstall it from the ZenShop Workshop: the store verifies the Workshop signature before installing it. Licensed under AGPL-3.0.' \
+            "$PLUGIN_PACKAGE" "$VERSION")
           gh release create "v$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
