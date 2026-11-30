@@ -13,8 +13,15 @@ from app.plugins.stripe.errors import StripeCheckoutError
 logger = logging.getLogger(__name__)
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _verify_livemode_and_owner(obj: Dict[str, Any], tx: Any, expected_livemode: Optional[bool], kind: str) -> None:
     reference = getattr(tx, "session_id", "?")
+    if expected_livemode is True and obj.get("livemode") is not True:
+        logger.error("Missing or non-live livemode for Stripe %s %s: got %s", kind, reference, obj.get("livemode"))
+        raise StripeCheckoutError("Invalid response from the payment provider.")
     if expected_livemode is not None and "livemode" in obj:
         if bool(obj["livemode"]) != expected_livemode:
             logger.error("Livemode mismatch for Stripe %s %s: got %s vs expected %s", kind, reference, obj.get("livemode"), expected_livemode)
@@ -50,7 +57,7 @@ def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Opt
     if paid_currency != (tx.currency or "").upper():
         logger.error("Currency mismatch for Stripe session %s: paid %s vs expected %s", reference, paid_currency, tx.currency)
         raise StripeCheckoutError("Currency reconciliation failed: the currency does not match the expected order.")
-    if paid_units != expected_units:
+    if not _is_strict_int(paid_units) or paid_units != expected_units:
         logger.error("Amount mismatch for Stripe session %s: paid %s vs expected %s (%s)", reference, paid_units, expected_units, tx.currency)
         raise StripeCheckoutError("Amount reconciliation failed: the paid amount does not match the expected order.")
 
@@ -78,7 +85,8 @@ def verify_paid_intent(intent: Dict[str, Any], tx: Any, expected_livemode: Optio
     if (intent.get("currency") or "").upper() != (tx.currency or "").upper():
         logger.error("Currency mismatch for Stripe PaymentIntent %s", reference)
         raise StripeCheckoutError("Currency reconciliation failed: the currency does not match the expected order.")
-    if intent.get("amount_received", intent.get("amount")) != stripe_unit_amount(tx.amount, tx.currency):
+    paid_units = intent.get("amount_received", intent.get("amount"))
+    if not _is_strict_int(paid_units) or paid_units != stripe_unit_amount(tx.amount, tx.currency):
         logger.error("Amount mismatch for Stripe PaymentIntent %s", reference)
         raise StripeCheckoutError("Amount reconciliation failed: the paid amount does not match the expected order.")
     return intent["id"]

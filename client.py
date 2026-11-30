@@ -87,6 +87,16 @@ def _flatten(data: Mapping[str, Any], prefix: str = "") -> List[Tuple[str, str]]
     return pairs
 
 
+_SAFE_ERROR_FIELDS = ("type", "code", "param", "decline_code")
+
+
+def sanitize_stripe_error(details: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Return only non-sensitive Stripe error metadata safe for application logs."""
+    if not isinstance(details, Mapping):
+        return {}
+    return {k: details[k] for k in _SAFE_ERROR_FIELDS if details.get(k) is not None}
+
+
 class StripeClient:
     def __init__(
         self,
@@ -98,9 +108,21 @@ class StripeClient:
         transport: Optional[httpx.BaseTransport] = None,
     ):
         self.secret_key = (secret_key or "").strip()
-        self.publishable_key = (publishable_key or "").strip()
+        raw_pk = (publishable_key or "").strip()
+        validated_pk = raw_pk if raw_pk.startswith("pk_") else ""
+        if validated_pk and self.is_configured:
+            if self.environment == "live" and not validated_pk.startswith("pk_live_"):
+                logger.warning("Ignoring publishable_key that does not match live secret_key environment.")
+                validated_pk = ""
+            elif self.environment == "test" and validated_pk.startswith("pk_live_"):
+                logger.warning("Ignoring live publishable_key paired with test secret_key.")
+                validated_pk = ""
+        self.publishable_key = validated_pk
         self.webhook_secret = (webhook_secret or "").strip()
-        self._api_base = api_base.rstrip("/")
+        normalized_base = api_base.rstrip("/")
+        if transport is None and not normalized_base.startswith("https://"):
+            raise ValueError("Stripe API base URL must use HTTPS.")
+        self._api_base = normalized_base
         self._timeout = timeout
         self._transport = transport
 
@@ -114,14 +136,16 @@ class StripeClient:
 
     @property
     def environment(self) -> str:
-        return "live" if "_live_" in self.secret_key else "test"
+        return "live" if self.secret_key.startswith(("sk_live_", "rk_live_")) else "test"
 
     def _request(self, method: str, path: str, form: Optional[Mapping[str, Any]] = None, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        if not self.is_configured:
+            raise StripeAPIError("Stripe secret key is not configured.")
         headers = {"Authorization": f"Bearer {self.secret_key}", "Stripe-Version": "2024-06-20"}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         try:
-            with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
+            with httpx.Client(timeout=self._timeout, transport=self._transport, follow_redirects=False) as client:
                 # Encoded here: httpx >= 0.28 takes a list of pairs passed as ``data`` for a byte stream.
                 pairs = _flatten(form or {})
                 if pairs:
@@ -138,10 +162,11 @@ class StripeClient:
             body = {}
         if response.status_code >= 400:
             error = body.get("error") if isinstance(body, dict) else None
+            safe_message = (error or {}).get("message") if isinstance(error, dict) else None
             raise StripeAPIError(
-                f"Stripe API error (HTTP {response.status_code}): {(error or {}).get('message', response.text)}",
+                f"Stripe API error (HTTP {response.status_code}): {safe_message or 'Unexpected error response'}",
                 status_code=response.status_code,
-                details=error or {},
+                details=error if isinstance(error, dict) else {},
             )
         return body
 
@@ -163,7 +188,9 @@ class StripeClient:
         self, payment_intent: str, amount_units: Optional[int] = None, idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"payment_intent": payment_intent}
-        if amount_units:
+        if amount_units is not None:
+            if isinstance(amount_units, bool) or not isinstance(amount_units, int) or amount_units <= 0:
+                raise ValueError("Refund amount_units must be a positive integer.")
             params["amount"] = amount_units
         return self._request("POST", "/refunds", params, idempotency_key=idempotency_key)
 
@@ -174,14 +201,20 @@ class StripeClient:
         """Verify the ``Stripe-Signature`` header (HMAC-SHA256 of ``t.payload``) and parse the event."""
         if not self.webhook_secret:
             raise StripeSignatureError("Stripe webhook secret not configured")
+        if not signature_header or len(signature_header) > 4096:
+            raise StripeSignatureError("Malformed Stripe-Signature header")
         timestamp, signatures = None, []
-        for part in (signature_header or "").split(","):
+        for part in signature_header.split(","):
             key, _, value = part.strip().partition("=")
             if key == "t":
+                if timestamp is not None:
+                    raise StripeSignatureError("Malformed Stripe-Signature header")
                 timestamp = value
             elif key == "v1":
                 signatures.append(value)
-        if not timestamp or not timestamp.isdigit() or not signatures:
+                if len(signatures) > 10:
+                    raise StripeSignatureError("Malformed Stripe-Signature header")
+        if not timestamp or not timestamp.isascii() or not timestamp.isdigit() or len(timestamp) > 15 or not signatures:
             raise StripeSignatureError("Malformed Stripe-Signature header")
         signed = f"{timestamp}.".encode() + payload
         expected = hmac.new(self.webhook_secret.encode(), signed, hashlib.sha256).hexdigest()
@@ -190,9 +223,12 @@ class StripeClient:
         if abs(clock() - int(timestamp)) > tolerance:
             raise StripeSignatureError("Stripe webhook timestamp outside the tolerance window")
         try:
-            return json.loads(payload)
+            parsed = json.loads(payload)
         except ValueError as exc:
             raise StripeSignatureError("Stripe webhook payload is not valid JSON") from exc
+        if not isinstance(parsed, dict):
+            raise StripeSignatureError("Stripe webhook payload must be a JSON object")
+        return parsed
 
 
 def stripe_client_from_settings(settings_orm: Any) -> StripeClient:

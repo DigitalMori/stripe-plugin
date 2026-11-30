@@ -93,7 +93,8 @@ class StripeWebhookHandler:
             handled = self._settle_intent(session)
         if handled:
             _mark_event_processed(event_id, time.time())
-        return {"status": "success", "event_type": event_type}
+            return {"status": "success", "event_type": event_type}
+        return {"status": "retry", "event_type": event_type}
 
     def _settle(self, session: Dict[str, Any]) -> bool:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))

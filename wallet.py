@@ -18,7 +18,14 @@ import uuid
 from typing import Any, Dict, Optional
 
 from app.core.wallets import FAILED, GOOGLE_PAY, REQUIRES_ACTION, SUCCEEDED, WalletContext, WalletResult
-from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_exponent, stripe_unit_amount
+from app.plugins.stripe.client import (
+    STRIPE_DECIMALS,
+    StripeAPIError,
+    StripeClient,
+    sanitize_stripe_error,
+    stripe_exponent,
+    stripe_unit_amount,
+)
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.finalizer import (
     SIMULATED_PAYMENT_PREFIX,
@@ -112,6 +119,20 @@ class StripeWalletProcessor:
             sessions.commit()
         except Exception as exc:
             ctx.session.rollback()
+            existing = sessions.get_by_session_id(intent["id"])
+            if existing is not None:
+                if existing.user_id is None or existing.user_id != user_id:
+                    raise StripeCheckoutError("Card payment session not found.") from exc
+                if existing.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+                    raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.") from exc
+                if existing.order_id:
+                    return WalletResult(
+                        SUCCEEDED,
+                        reference=existing.session_id,
+                        order_id=existing.order_id,
+                        order_number=getattr(existing.order, "order_number", None),
+                    )
+                return self._outcome(intent, existing, ctx)
             logger.error("Failed to persist Stripe wallet session for PaymentIntent %s: %s", intent["id"], exc, exc_info=True)
             if not self._simulate:
                 try:
@@ -126,6 +147,8 @@ class StripeWalletProcessor:
         return self._outcome(intent, tx, ctx)
 
     def confirm(self, wallet: str, reference: str, ctx: WalletContext) -> WalletResult:
+        if not reference or not reference.startswith(("pi_", SIMULATED_INTENT_PREFIX)):
+            raise StripeCheckoutError("Card payment session not found.")
         sessions = StripeSessionRepository(ctx.session)
         tx = sessions.get_by_session_id(reference)
         user_id = getattr(ctx.user, "id", None)
@@ -161,9 +184,11 @@ class StripeWalletProcessor:
         try:
             return self._client.create_payment_intent(params, idempotency_key=idempotency_key)
         except StripeAPIError as exc:
-            logger.warning("Stripe wallet payment refused: %s (status %s)", exc, exc.status_code)
-            decline = (exc.details or {}).get("message") if exc.status_code == 402 else None
-            raise StripeCheckoutError(decline or "Unable to complete the payment. Please try another card.")
+            logger.warning(
+                "Stripe wallet payment refused (status %s, details: %s)",
+                exc.status_code, sanitize_stripe_error(exc.details),
+            )
+            raise StripeCheckoutError("Unable to complete the payment. Please try another card.")
 
     def _retrieve(self, intent_id: str) -> Dict[str, Any]:
         if intent_id.startswith(SIMULATED_INTENT_PREFIX):

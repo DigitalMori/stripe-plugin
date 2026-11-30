@@ -1,7 +1,7 @@
 """Request/response models of the Stripe plugin API."""
 
 import re
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -32,7 +32,7 @@ class CreateStripeSessionRequest(BaseModel):
     billing_city: Optional[str] = Field(default=None, max_length=120)
     billing_postal_code: Optional[str] = Field(default=None, max_length=30)
     billing_country: Optional[str] = Field(default=None, description="ISO 3166-1 alpha-2 (default: shipping)")
-    discount_codes: Optional[List[str]] = Field(default=None, max_length=20)
+    discount_codes: Optional[List[Annotated[str, Field(max_length=64)]]] = Field(default=None, max_length=20)
     customer_notes: Optional[str] = Field(default=None, max_length=2000)
     currency: Optional[str] = Field(
         default=None, max_length=10,

@@ -16,10 +16,19 @@ import logging
 import time
 import uuid
 from typing import Any, Callable, Dict, Optional, Protocol
+from urllib.parse import urlsplit
+
+from sqlalchemy.exc import IntegrityError
 
 from app.core.delivery_methods import DeliveryMethod
 from app.core.exceptions import AuthenticationFailedError, BusinessRuleViolationError, DomainValidationError
-from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_unit_amount
+from app.plugins.stripe.client import (
+    STRIPE_DECIMALS,
+    StripeAPIError,
+    StripeClient,
+    sanitize_stripe_error,
+    stripe_unit_amount,
+)
 from app.plugins.stripe.errors import StripeCheckoutError, StripeSessionForbiddenError
 from app.plugins.stripe.finalizer import (
     SIMULATED_PAYMENT_PREFIX,
@@ -39,6 +48,21 @@ logger = logging.getLogger(__name__)
 
 SIMULATED_SESSION_PREFIX = "sim_cs_"
 PAYMENT_METHOD_LABELS = {"card": "Stripe", "google_pay": "Google Pay (Stripe)"}
+
+
+def _is_valid_checkout_url(url: Any) -> bool:
+    """Allow only HTTPS redirect URLs hosted on checkout.stripe.com without credentials or control chars."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in url):
+        return False
+    parts = urlsplit(url)
+    return (
+        parts.scheme == "https"
+        and parts.hostname == "checkout.stripe.com"
+        and parts.username is None
+        and parts.password is None
+    )
 
 
 class ICheckoutQuoter(Protocol):
@@ -108,7 +132,14 @@ class StripeCheckoutService:
             discount_codes=request.discount_codes or [],
             customer_notes=request.customer_notes,
         ))
-        self._sessions.commit()
+        try:
+            self._sessions.commit()
+        except IntegrityError as exc:
+            if hasattr(self._sessions, "rollback"):
+                self._sessions.rollback()
+            existing = self._sessions.get_by_session_id(session_id)
+            if existing is None or existing.user_id != user.id:
+                raise StripeCheckoutError("Unable to start the card payment. Please try again later.") from exc
         return {
             "session_id": session_id,
             "url": checkout_url,
@@ -155,6 +186,7 @@ class StripeCheckoutService:
             "delivery_method": str(request.delivery_method or ""),
             "shipping_info": request.model_dump(mode="json", include=set(SHIPPING_FIELDS)),
             "discount_codes": request.discount_codes or [],
+            "customer_notes": request.customer_notes or "",
             "wallet": request.wallet,
             "success_url": success_url,
             "cancel_url": cancel_url,
@@ -164,11 +196,14 @@ class StripeCheckoutService:
         try:
             data = self._client.create_checkout_session(params, idempotency_key=idempotency_key)
         except StripeAPIError as exc:
-            logger.error("Stripe session creation failed: %s (status: %s, details: %s)", exc, exc.status_code, exc.details)
+            logger.error(
+                "Stripe session creation failed (status: %s, details: %s)",
+                exc.status_code, sanitize_stripe_error(exc.details),
+            )
             if (exc.details or {}).get("code") == "amount_too_small":
                 raise StripeCheckoutError("The order total is below the minimum amount accepted for card payments.")
             raise StripeCheckoutError("Unable to start the card payment. Please try again later.")
-        if not data.get("id") or not data.get("url"):
+        if not data.get("id") or not _is_valid_checkout_url(data.get("url")):
             raise StripeCheckoutError("Invalid response from the payment provider.")
         return data["id"], data["url"], False
 
@@ -180,6 +215,12 @@ class StripeCheckoutService:
         tx = self._authorized_session(request.session_id, user)
         if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
+        is_sim_record = (
+            tx.session_id.startswith(SIMULATED_SESSION_PREFIX)
+            or (tx.payment_intent_id or "").startswith(SIMULATED_PAYMENT_PREFIX)
+        )
+        if is_sim_record and (self._client.is_configured or not self._allow_simulation):
+            raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
         already_completed = bool(tx.order_id)
 
         if not tx.payment_intent_id:
@@ -230,6 +271,8 @@ class StripeCheckoutService:
             raise StripeCheckoutError(str(exc)) from exc
 
     def _authorized_session(self, session_id: str, user: UserInternal) -> StripeCheckoutSessionORM:
+        if not session_id or not session_id.startswith(("cs_", SIMULATED_SESSION_PREFIX)):
+            raise StripeCheckoutError("Card payment session not found.")
         tx = self._sessions.get_by_session_id(session_id)
         if not tx:
             raise StripeCheckoutError("Card payment session not found.")

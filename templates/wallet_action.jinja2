@@ -4,7 +4,13 @@
                 window.ZenShopWalletProcessors = window.ZenShopWalletProcessors || {};
                 window.ZenShopWalletProcessors.stripe = {
                     async handleAction(action) {
-                        if (!action || action.type !== 'stripe_next_action' || !action.client_secret) {
+                        if (
+                            !action
+                            || action.type !== 'stripe_next_action'
+                            || !action.client_secret
+                            || typeof action.publishable_key !== 'string'
+                            || !action.publishable_key.startsWith('pk_')
+                        ) {
                             throw new Error({{ _('The card payment could not be completed.') | tojson }});
                         }
                         if (!window.Stripe) {
