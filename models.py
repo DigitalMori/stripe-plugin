@@ -12,7 +12,7 @@ class StripeCheckoutSessionORM(Base):
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     session_id = Column(String(255), unique=True, nullable=False, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     # What Stripe charges (customer presentment currency) ...
     amount = Column(Numeric(12, 2), nullable=False)
     currency = Column(String(3), nullable=False)

@@ -1,5 +1,6 @@
 """Persistence of Stripe checkout sessions (the plugin owns its table)."""
 
+from datetime import datetime
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -23,6 +24,18 @@ class StripeSessionRepository:
             .populate_existing()
             .one()
         )
+
+    def redact_stale_pii(self, cutoff: datetime) -> int:
+        """Anonymize PII on abandoned/expired checkout sessions older than ``cutoff``."""
+        updated = (
+            self.db.query(StripeCheckoutSessionORM)
+            .filter(
+                StripeCheckoutSessionORM.status.in_(("CREATED", "EXPIRED")),
+                StripeCheckoutSessionORM.created_at < cutoff,
+            )
+            .update({"shipping_info": {}, "customer_notes": None}, synchronize_session=False)
+        )
+        return int(updated or 0)
 
     def add(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM:
         self.db.add(tx)

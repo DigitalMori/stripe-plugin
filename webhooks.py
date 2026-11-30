@@ -1,5 +1,6 @@
 """Signed Stripe webhooks: settle paid Checkout Sessions exactly like the browser confirmation does."""
 
+from collections import OrderedDict
 import logging
 import threading
 import time
@@ -17,28 +18,40 @@ logger = logging.getLogger(__name__)
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
+MAX_PROCESSED_EVENTS = 10_000
 
-_PROCESSED_EVENTS: Dict[str, float] = {}
+_PROCESSED_EVENTS: "OrderedDict[str, float]" = OrderedDict()
 _PROCESSED_EVENTS_LOCK = threading.Lock()
+
+
+def _prune_stale_events(now: float) -> None:
+    cutoff = now - WEBHOOK_TOLERANCE_SECONDS
+    while _PROCESSED_EVENTS:
+        oldest_id, oldest_ts = next(iter(_PROCESSED_EVENTS.items()))
+        if oldest_ts >= cutoff:
+            break
+        _PROCESSED_EVENTS.pop(oldest_id, None)
 
 
 def _is_duplicate_event(event_id: str, now: float) -> bool:
     """Return True if ``event_id`` was already processed within the webhook tolerance window."""
     if not event_id:
         return False
-    cutoff = now - WEBHOOK_TOLERANCE_SECONDS
     with _PROCESSED_EVENTS_LOCK:
-        stale = [eid for eid, ts in _PROCESSED_EVENTS.items() if ts < cutoff]
-        for eid in stale:
-            del _PROCESSED_EVENTS[eid]
+        _prune_stale_events(now)
         return event_id in _PROCESSED_EVENTS
 
 
 def _mark_event_processed(event_id: str, now: float) -> None:
-    """Record ``event_id`` as processed after handling completes."""
+    """Record ``event_id`` as processed after handling completes (bounded to prevent memory exhaustion)."""
     if not event_id:
         return
     with _PROCESSED_EVENTS_LOCK:
+        _prune_stale_events(now)
+        if event_id in _PROCESSED_EVENTS:
+            _PROCESSED_EVENTS.move_to_end(event_id)
+        elif len(_PROCESSED_EVENTS) >= MAX_PROCESSED_EVENTS:
+            _PROCESSED_EVENTS.popitem(last=False)
         _PROCESSED_EVENTS[event_id] = now
 
 
@@ -60,10 +73,11 @@ class StripeWebhookHandler:
         event = self._client.construct_event(payload, signature_header)
         event_type = event.get("type", "")
         expected_livemode = self._client.environment == "live"
-        if "livemode" in event and bool(event["livemode"]) != expected_livemode:
+        event_livemode = event.get("livemode")
+        if (expected_livemode and event_livemode is not True) or (not expected_livemode and event_livemode is True):
             logger.warning(
                 "Stripe webhook rejected: livemode=%s does not match client environment=%s",
-                event.get("livemode"), self._client.environment,
+                event_livemode, self._client.environment,
             )
             return {"status": "ignored", "event_type": event_type}
         event_id = str(event.get("id") or "")
@@ -91,7 +105,7 @@ class StripeWebhookHandler:
         if session.get("payment_status") != "paid":
             return True  # async methods (e.g. SEPA) settle on async_payment_succeeded
         try:
-            payment_intent = verify_paid_session(session, tx)
+            payment_intent = verify_paid_session(session, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
             logger.error("Stripe webhook rejected for session %s: payment does not match the snapshot.", tx.session_id)
             return True
@@ -113,7 +127,7 @@ class StripeWebhookHandler:
         if tx is None or tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             return True  # a Checkout Session's intent, already settled, or terminal
         try:
-            payment_intent = verify_paid_intent(intent, tx)
+            payment_intent = verify_paid_intent(intent, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
             logger.error("Stripe webhook rejected for PaymentIntent %s: payment does not match the snapshot.", tx.session_id)
             return True
@@ -135,4 +149,6 @@ class StripeWebhookHandler:
             tx = self._sessions.lock(tx)
             if tx.status == "CREATED":
                 tx.status = "EXPIRED"
+                tx.shipping_info = {}
+                tx.customer_notes = None
             self._sessions.commit()
