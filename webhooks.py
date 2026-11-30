@@ -1,4 +1,10 @@
-"""Signed Stripe webhooks: settle paid Checkout Sessions exactly like the browser confirmation does."""
+"""Signed Stripe webhooks: settle paid Checkout Sessions exactly like the browser confirmation does.
+
+An event is only a notification: the object it carries is a snapshot taken when the event was created
+(Stripe resends it unchanged on retries, possibly days later, after a refund or a dispute) and anyone
+holding a leaked signing secret could forge it. Before money turns into an order, the Checkout Session
+or PaymentIntent is read again from the Stripe API and that version is reconciled.
+"""
 
 from collections import OrderedDict
 import logging
@@ -6,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeClient
+from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeAPIError, StripeClient, sanitize_stripe_error
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.finalizer import TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
 from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
@@ -56,6 +62,16 @@ def _mark_event_processed(event_id: str, now: float) -> None:
         elif len(_PROCESSED_EVENTS) >= MAX_PROCESSED_EVENTS:
             _PROCESSED_EVENTS.popitem(last=False)
         _PROCESSED_EVENTS[event_id] = now
+
+
+def _is_zenshop_wallet_intent(intent: Dict[str, Any]) -> bool:
+    """A wallet PaymentIntent created by this plugin (it always sets both metadata keys).
+
+    The Stripe account may be shared with other applications: only ZenShop's own intents are ever
+    refunded or cancelled as orphans.
+    """
+    metadata = intent.get("metadata") or {}
+    return bool(metadata.get("wallet")) and bool(str(metadata.get("zenshop_user_id") or "").strip())
 
 
 class StripeWebhookHandler:
@@ -112,11 +128,15 @@ class StripeWebhookHandler:
             return True  # already settled or terminal (refunded/expired)
         if session.get("payment_status") != "paid":
             return True  # async methods (e.g. SEPA) settle on async_payment_succeeded
+        current = self._current("checkout session", tx.session_id, self._client.retrieve_checkout_session)
+        if current is None:
+            return False  # Stripe unreachable: never settle on the event snapshot, let Stripe retry
         try:
-            payment_intent = verify_paid_session(session, tx, expected_livemode=self._client.environment == "live")
+            payment_intent = verify_paid_session(current, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
-            # Stripe says paid, the snapshot disagrees: money is held with no order and no refund.
-            logger.critical("Stripe session %s is paid but does not match the snapshot: no order created. Manual review required.", tx.session_id)
+            # The event says paid, Stripe's current session does not settle the snapshot (amount, currency,
+            # owner, refund, dispute or not paid at all): money may be held with no order and no refund.
+            logger.critical("Stripe session %s was notified as paid but does not reconcile with the snapshot: no order created. Manual review required.", tx.session_id)
             return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
@@ -132,9 +152,15 @@ class StripeWebhookHandler:
 
     def _settle_intent(self, intent: Dict[str, Any]) -> bool:
         """A wallet PaymentIntent succeeded (e.g. after 3-D Secure, even if the browser never came back)."""
-        tx = self._sessions.get_by_session_id(str(intent.get("id") or ""))
+        intent_id = str(intent.get("id") or "")
+        tx = self._sessions.get_by_session_id(intent_id)
         if tx is None:
-            if (intent.get("metadata") or {}).get("wallet"):
+            if _is_zenshop_wallet_intent(intent):
+                intent = self._current("PaymentIntent", intent_id, self._client.retrieve_payment_intent)
+                if intent is None:
+                    return False
+                if not _is_zenshop_wallet_intent(intent):
+                    return True  # Stripe's own copy says it is not ours: never refund it
                 created = intent.get("created")
                 if not isinstance(created, int) or time.time() - created < ORPHAN_INTENT_GRACE_SECONDS:
                     return False  # the wallet request may still be saving its record: let Stripe retry later
@@ -142,13 +168,16 @@ class StripeWebhookHandler:
                 logger.error("Stripe wallet PaymentIntent %s succeeded without a ZenShop record; refunding.", intent.get("id"))
                 from app.plugins.stripe.wallet import release_orphan_intent
                 release_orphan_intent(self._client, intent)
-            return True  # otherwise a Checkout Session's intent (settled by checkout.session.* events)
+            return True  # a Checkout Session's intent (settled by checkout.session.* events) or not ZenShop's
         if tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             return True  # already settled or terminal
+        current = self._current("PaymentIntent", tx.session_id, self._client.retrieve_payment_intent)
+        if current is None:
+            return False
         try:
-            payment_intent = verify_paid_intent(intent, tx, expected_livemode=self._client.environment == "live")
+            payment_intent = verify_paid_intent(current, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
-            logger.critical("Stripe PaymentIntent %s succeeded but does not match the snapshot: no order created. Manual review required.", tx.session_id)
+            logger.critical("Stripe PaymentIntent %s was notified as succeeded but does not reconcile with the snapshot: no order created. Manual review required.", tx.session_id)
             return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
@@ -161,6 +190,18 @@ class StripeWebhookHandler:
         except StripeCheckoutError:
             logger.error("Stripe PaymentIntent %s paid but the order could not be created yet.", tx.session_id)
             return tx.status in TERMINAL_NON_COMPLETABLE_STATUSES
+
+    def _current(self, kind: str, object_id: str, retrieve: Callable[[str], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The object as Stripe holds it now (charge expanded); None when the API cannot be reached."""
+        try:
+            current = retrieve(object_id)
+        except StripeAPIError as exc:
+            logger.error(
+                "Stripe webhook: %s %s lookup failed (status: %s, details: %s); Stripe will retry.",
+                kind, object_id, exc.status_code, sanitize_stripe_error(exc.details),
+            )
+            return None
+        return current if isinstance(current, dict) else None
 
     def _expire(self, session: Dict[str, Any]) -> None:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))

@@ -16,6 +16,19 @@ from app.plugins.stripe.router import _same_origin_url
 from app.plugins.stripe.schemas import CreateStripeSessionRequest
 
 
+def _api_client(objects=None, webhook_secret="whsec_test", status_code=200):
+    """StripeClient whose API answers from ``objects`` (keyed by id) instead of the network."""
+    import httpx
+
+    def answer(request):
+        object_id = request.url.path.rstrip("/").split("/")[-1]
+        if status_code >= 400 or object_id not in (objects or {}):
+            return httpx.Response(status_code if status_code >= 400 else 404, json={"error": {"type": "api_error"}})
+        return httpx.Response(200, json=objects[object_id])
+
+    return StripeClient(secret_key="sk_test_1", webhook_secret=webhook_secret, transport=httpx.MockTransport(answer))
+
+
 def test_publishable_key_rejects_secret_prefixes():
     for bad_key in ("sk_live_secret", "rk_live_restricted", "whsec_webhook", "arbitrary"):
         client = StripeClient(secret_key="sk_test_123", publishable_key=bad_key)
@@ -289,7 +302,8 @@ def test_sec10_same_origin_url_blocks_dot_traversal_and_webhook_signals_retry():
     base = get_safe_base_url(req).rstrip("/")
     assert _same_origin_url(req, "/checkout/../../admin", "/checkout") == f"{base}/checkout"
 
-    client = StripeClient(secret_key="sk_test_1", webhook_secret="whsec_test")
+    client = _api_client({"cs_retry_1": {"id": "cs_retry_1", "status": "complete", "payment_status": "paid",
+                                          "amount_total": 1000, "currency": "eur", "payment_intent": "pi_retry_1"}})
     sessions = MagicMock()
     tx = SimpleNamespace(session_id="cs_retry_1", user_id=99, amount="10.00", currency="EUR", status="CREATED", order_id=None)
     sessions.get_by_session_id.return_value = tx
@@ -420,15 +434,19 @@ def test_r4_03_webhook_refunds_old_orphan_wallet_intent_and_defers_fresh_one():
     from app.plugins.stripe import webhooks
 
     client = MagicMock(environment="test")
+    known = {}
+    client.retrieve_payment_intent.side_effect = lambda intent_id: known[intent_id]
     sessions = MagicMock()
     sessions.get_by_session_id.return_value = None
     handler = webhooks.StripeWebhookHandler(client, sessions, MagicMock(), user_loader=lambda _uid: None)
     now = int(time.time())
-    fresh = {"id": "pi_f", "status": "succeeded", "created": now, "metadata": {"wallet": "google_pay"}}
+    fresh = {"id": "pi_f", "status": "succeeded", "created": now, "metadata": {"wallet": "google_pay", "zenshop_user_id": "7"}}
+    known["pi_f"] = fresh
     assert handler._settle_intent(fresh) is False
     client.create_refund.assert_not_called()
 
     old = dict(fresh, id="pi_old", created=now - webhooks.ORPHAN_INTENT_GRACE_SECONDS - 5)
+    known["pi_old"] = old
     assert handler._settle_intent(old) is True
     client.create_refund.assert_called_once()
 
@@ -641,7 +659,8 @@ def test_r5_07_unreconciled_paid_webhook_raises_a_critical_alert(caplog):
     from unittest.mock import MagicMock
     from app.plugins.stripe.webhooks import StripeWebhookHandler
 
-    client = StripeClient(secret_key="sk_test_1", webhook_secret="whsec_test")
+    client = _api_client({"cs_r5_7": {"id": "cs_r5_7", "status": "complete", "payment_status": "paid",
+                                       "amount_total": 1, "currency": "eur", "payment_intent": "pi_x"}})
     tx = _paid_tx(session_id="cs_r5_7", status="CREATED", payment_intent_id=None, amount=30.0)
     sessions = MagicMock()
     sessions.get_by_session_id.return_value = tx
@@ -650,3 +669,224 @@ def test_r5_07_unreconciled_paid_webhook_raises_a_critical_alert(caplog):
         assert handler._settle({"id": "cs_r5_7", "status": "complete", "payment_status": "paid",
                                 "amount_total": 1, "currency": "eur", "payment_intent": "pi_x"}) is True
     assert any(r.levelno == logging.CRITICAL and "Manual review" in r.getMessage() for r in caplog.records)
+
+
+# ---- R6 security assessment regression tests (R6-01 .. R6-05) ----
+
+def test_r6_01_long_customer_notes_still_place_the_order_within_the_core_limit():
+    """R6-01: prefix + 2000-char notes used to fail CreateOrderPayload validation: paid, no order, no refund."""
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.finalizer import MAX_ORDER_NOTES_LENGTH, STATUS_COMPLETED, StripeOrderFinalizer
+
+    sessions = MagicMock()
+    sessions.lock.side_effect = lambda t: t
+    orders = MagicMock()
+    orders.create_order.return_value = SimpleNamespace(id=5, order_number="ORD-5", total_amount=30.0)
+    finalizer = StripeOrderFinalizer(sessions, orders, lambda _id: None, lambda _ref: None, environment="live")
+    tx = _paid_tx(customer_notes="x" * 2000)
+
+    finalizer.finalize_paid_session(tx, SimpleNamespace(id=7))
+
+    payload = orders.create_order.call_args.kwargs["payload"]
+    assert len(payload.customer_notes) == MAX_ORDER_NOTES_LENGTH
+    assert payload.customer_notes.startswith("[Stripe PaymentIntent: pi_r4_1 (LIVE)]")
+    assert tx.status == STATUS_COMPLETED and tx.order_id == 5
+
+
+def test_r6_01_payload_that_cannot_be_built_is_refunded_not_stranded():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.finalizer import STATUS_REFUNDED, StripeOrderFinalizer
+
+    sessions = MagicMock()
+    sessions.lock.side_effect = lambda t: t
+    orders = MagicMock()
+    refund = MagicMock()
+    finalizer = StripeOrderFinalizer(sessions, orders, lambda _id: None, lambda _ref: None,
+                                     environment="test", refund_payment=refund)
+    tx = _paid_tx(cart_items=[{"product_id": "not-a-number", "quantity": 1}])  # rejected by the order schema
+
+    with pytest.raises(StripeCheckoutError, match="automatically refunded"):
+        finalizer.finalize_paid_session(tx, SimpleNamespace(id=7))
+    orders.create_order.assert_not_called()
+    refund.assert_called_once_with("pi_r4_1")
+    assert tx.status == STATUS_REFUNDED
+
+
+def _paid_checkout_session(session_id, **overrides):
+    values = {"id": session_id, "status": "complete", "payment_status": "paid", "amount_total": 3000,
+              "currency": "eur", "livemode": False,
+              "payment_intent": {"id": "pi_r6", "status": "succeeded",
+                                 "latest_charge": {"id": "ch_r6", "refunded": False, "amount_refunded": 0, "disputed": False}}}
+    values.update(overrides)
+    return values
+
+
+def _paid_event(session_id, event_id):
+    """The snapshot an event carries: paid, PaymentIntent not expanded (refunds/disputes invisible)."""
+    return {"id": event_id, "type": "checkout.session.completed", "livemode": False,
+            "data": {"object": {"id": session_id, "status": "complete", "payment_status": "paid",
+                                "amount_total": 3000, "currency": "eur", "payment_intent": "pi_r6"}}}
+
+
+@pytest.mark.parametrize("current, settles", [
+    ("paid", True),
+    ("refunded", False),   # event retried after a refund: its snapshot still says paid
+    ("disputed", False),   # chargeback opened before the retry
+    ("unpaid", False),     # forged event (leaked whsec): Stripe never saw a payment
+])
+def test_r6_02_webhook_settles_only_what_stripe_currently_reports(current, settles):
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.webhooks import StripeWebhookHandler
+
+    sid = f"cs_r6_{current}"
+    charge = {"id": "ch_r6", "refunded": current == "refunded", "amount_refunded": 3000 if current == "refunded" else 0,
+              "disputed": current == "disputed"}
+    stripe_now = _paid_checkout_session(sid, payment_intent={"id": "pi_r6", "status": "succeeded", "latest_charge": charge})
+    if current == "unpaid":
+        stripe_now.update(status="open", payment_status="unpaid")
+    client = _api_client({sid: stripe_now})
+    tx = _paid_tx(session_id=sid, status="CREATED", payment_intent_id=None)
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    finalizer = MagicMock()
+    finalizer.record_payment.side_effect = lambda t, pi: t
+    handler = StripeWebhookHandler(client, sessions, finalizer, user_loader=lambda _uid: SimpleNamespace(id=7))
+
+    payload, sig = _signed(b"whsec_test", _paid_event(sid, f"evt_r6_{current}"))
+    assert handler.handle(payload, sig)["status"] == "success"
+    assert finalizer.finalize_paid_session.called is settles
+    assert finalizer.record_payment.called is settles
+
+
+def test_r6_02_webhook_retries_when_stripe_cannot_be_reached():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.webhooks import StripeWebhookHandler
+
+    tx = _paid_tx(session_id="cs_r6_down", status="CREATED", payment_intent_id=None)
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    finalizer = MagicMock()
+    handler = StripeWebhookHandler(_api_client(status_code=500), sessions, finalizer, user_loader=lambda _uid: None)
+
+    payload, sig = _signed(b"whsec_test", _paid_event("cs_r6_down", "evt_r6_down"))
+    assert handler.handle(payload, sig)["status"] == "retry"
+    finalizer.record_payment.assert_not_called()
+
+
+def test_r6_02_wallet_intent_event_is_read_back_from_stripe():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.webhooks import StripeWebhookHandler
+
+    tx = _paid_tx(session_id="pi_r6_w", status="CREATED", payment_intent_id=None)
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    finalizer = MagicMock()
+    stripe_now = {"id": "pi_r6_w", "status": "succeeded", "currency": "eur", "amount_received": 3000, "livemode": False,
+                  "latest_charge": {"id": "ch", "disputed": True}}
+    handler = StripeWebhookHandler(_api_client({"pi_r6_w": stripe_now}), sessions, finalizer, user_loader=lambda _uid: None)
+
+    event_snapshot = dict(stripe_now, latest_charge="ch")  # the event does not expand the charge
+    assert handler._settle_intent(event_snapshot) is True
+    finalizer.record_payment.assert_not_called()  # disputed per Stripe: no order
+
+
+def test_r6_03_dispute_before_the_order_blocks_the_session_for_good():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.finalizer import STATUS_DISPUTED, StripeOrderFinalizer
+
+    sessions = MagicMock()
+    sessions.lock.side_effect = lambda t: t
+    orders = MagicMock()
+    finalizer = StripeOrderFinalizer(sessions, orders, lambda _id: None, lambda _ref: None, environment="test")
+    tx = _paid_tx()  # PAID: money recorded, no order yet
+
+    finalizer.payment_disputed(tx)
+    assert tx.status == STATUS_DISPUTED
+    with pytest.raises(StripeCheckoutError):
+        finalizer.finalize_paid_session(tx, SimpleNamespace(id=7))
+    orders.create_order.assert_not_called()
+
+    completed = _paid_tx(status="COMPLETED", order_id=42)  # with an order: R5-01 handling, status kept
+    _finalizer_with_order("processing")[0].payment_disputed(completed)
+    assert completed.status == "COMPLETED"
+
+
+def test_r6_03_confirm_asks_stripe_again_while_the_session_has_no_order():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.checkout import StripeCheckoutService
+    from app.plugins.stripe.schemas import ConfirmStripeSessionRequest
+
+    tx = _paid_tx(session_id="cs_r6_3", amount=30.0)  # PAID with pi_r4_1 recorded earlier, no order
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    client = MagicMock(is_configured=True, environment="test")
+    client.retrieve_checkout_session.return_value = _paid_checkout_session(
+        "cs_r6_3", payment_intent={"id": "pi_r4_1", "status": "succeeded",
+                                   "latest_charge": {"id": "ch", "refunded": False, "amount_refunded": 500}})
+    finalizer = MagicMock()
+    service = StripeCheckoutService(client, sessions, MagicMock(), MagicMock(), finalizer, "Shop", allow_simulation=False)
+
+    with pytest.raises(StripeCheckoutError, match="refunded"):
+        service.confirm_session(ConfirmStripeSessionRequest(session_id="cs_r6_3"), SimpleNamespace(id=7))
+    client.retrieve_checkout_session.assert_called_once_with("cs_r6_3")
+    finalizer.finalize_paid_session.assert_not_called()
+
+
+@pytest.mark.parametrize("enforce_fks", [False, True])
+def test_r6_04_customer_with_stripe_sessions_can_be_deleted(enforce_fks, caplog):
+    """R6-04: the backref used to NULL user_id on NOT NULL rows: IntegrityError, account not erasable."""
+    import logging
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+    import app.db.models  # noqa: F401  (registers the core tables)
+    from app.db.base import Base
+    from app.db.models import UserORM
+    from app.plugins.stripe.models import StripeCheckoutSessionORM
+    from app.plugins.stripe.plugin import StripePlugin
+
+    engine = create_engine("sqlite://")
+    if enforce_fks:
+        event.listen(engine, "connect", lambda conn, _rec: conn.execute("PRAGMA foreign_keys=ON"))
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    user, other = UserORM(email="gone@example.com", password="x"), UserORM(email="stays@example.com", password="x")
+    db.add_all([user, other])
+    db.commit()
+    for sid, owner, status in (("cs_a", user, "EXPIRED"), ("cs_b", user, "PAID"), ("cs_c", other, "CREATED")):
+        db.add(StripeCheckoutSessionORM(session_id=sid, user_id=owner.id, amount=1, currency="EUR", base_amount=1,
+                                        base_currency="EUR", status=status, cart_items=[], payment_intent_id=f"pi_{sid}"))
+    db.commit()
+    user_id = user.id
+
+    db.delete(user)
+    db.commit()  # used to raise IntegrityError
+    with caplog.at_level(logging.CRITICAL, logger="app.plugins.stripe.repository"):
+        StripePlugin().on_user_delete(user_id, db)
+
+    left = {s.session_id for s in db.query(StripeCheckoutSessionORM)}
+    assert left == {"cs_c"}
+    if not enforce_fks:  # rows the DB did not cascade: the paid one is reported before removal
+        assert any("cs_b" in r.getMessage() and "Manual refund" in r.getMessage() for r in caplog.records)
+
+
+def test_r6_05_orphan_release_only_touches_zenshop_wallet_intents():
+    """R6-05: any intent with metadata.wallet on a shared Stripe account used to be refunded."""
+    from unittest.mock import MagicMock
+    from app.plugins.stripe import webhooks
+
+    old = int(time.time()) - webhooks.ORPHAN_INTENT_GRACE_SECONDS - 5
+    foreign = {"id": "pi_foreign", "status": "succeeded", "created": old, "metadata": {"wallet": "apple_pay"}}
+    forged = {"id": "pi_forged", "status": "succeeded", "created": old,
+              "metadata": {"wallet": "google_pay", "zenshop_user_id": "7"}}  # event claims ZenShop ...
+    known = {"pi_foreign": foreign, "pi_forged": dict(forged, metadata={"wallet": "google_pay"})}  # ... Stripe does not
+    client = MagicMock(environment="test")
+    client.retrieve_payment_intent.side_effect = lambda intent_id: known[intent_id]
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = None
+    handler = webhooks.StripeWebhookHandler(client, sessions, MagicMock(), user_loader=lambda _uid: None)
+
+    assert handler._settle_intent(foreign) is True
+    assert handler._settle_intent(forged) is True
+    client.create_refund.assert_not_called()
+    client.cancel_payment_intent.assert_not_called()
+    client.retrieve_payment_intent.assert_called_once_with("pi_forged")  # foreign: filtered before any API call

@@ -233,7 +233,9 @@ class StripeCheckoutService:
             raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
         already_completed = bool(tx.order_id)
 
-        if not tx.payment_intent_id:
+        # Until an order exists, every confirmation asks Stripe again: a payment recorded earlier may have
+        # been refunded (even partially) or disputed since, and must not become an order.
+        if not already_completed:
             simulated = (
                 not self._client.is_configured and self._allow_simulation
                 and tx.session_id.startswith(SIMULATED_SESSION_PREFIX)
