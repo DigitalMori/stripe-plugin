@@ -105,16 +105,6 @@ class StripeOrderFinalizer:
         payload = self._order_payload(tx)
         try:
             new_order = self._orders.create_order(payload=payload, current_user=user, trusted_payment=True)
-            # SECURITY: processing only when the order total matches what was paid (base currency).
-            order_total = Decimal(str(getattr(new_order, "total_amount", 0) or 0))
-            expected_base = Decimal(str(base_amount_of(tx)))
-            if abs(order_total - expected_base) <= AMOUNT_TOLERANCE:
-                self._orders.update_status(order_id=new_order.id, new_status="processing", current_user=user)
-            else:
-                logger.error(
-                    "Stripe session %s: paid %s %s (base %s %s) but order %s totals %s. Order left pending for manual review.",
-                    tx.session_id, tx.amount, tx.currency, tx.base_amount, tx.base_currency, new_order.order_number, order_total,
-                )
         except Exception as exc:
             logger.error("Internal order registration failed after Stripe payment %s: %s", tx.payment_intent_id, exc, exc_info=True)
             refunded = self._try_auto_refund(tx)
@@ -123,6 +113,23 @@ class StripeOrderFinalizer:
             if refunded:
                 raise StripeCheckoutError("An error occurred while recording the order. Your payment has been automatically refunded.")
             raise StripeCheckoutError("An error occurred while recording the order.")
+
+        # SECURITY: processing only when the order total matches what was paid (base currency).
+        order_total = Decimal(str(getattr(new_order, "total_amount", 0) or 0))
+        expected_base = Decimal(str(base_amount_of(tx)))
+        if abs(order_total - expected_base) <= AMOUNT_TOLERANCE:
+            try:
+                self._orders.update_status(order_id=new_order.id, new_status="processing", current_user=user)
+            except Exception as exc:
+                logger.error(
+                    "Order %s created for Stripe payment %s, but status update to 'processing' failed: %s. Left pending for manual review.",
+                    getattr(new_order, "order_number", new_order.id), tx.payment_intent_id, exc, exc_info=True,
+                )
+        else:
+            logger.error(
+                "Stripe session %s: paid %s %s (base %s %s) but order %s totals %s. Order left pending for manual review.",
+                tx.session_id, tx.amount, tx.currency, tx.base_amount, tx.base_currency, new_order.order_number, order_total,
+            )
         return new_order
 
     def _try_auto_refund(self, tx: StripeCheckoutSessionORM) -> bool:

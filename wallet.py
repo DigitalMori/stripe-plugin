@@ -20,7 +20,11 @@ from typing import Any, Dict, Optional
 from app.core.wallets import FAILED, GOOGLE_PAY, REQUIRES_ACTION, SUCCEEDED, WalletContext, WalletResult
 from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_exponent, stripe_unit_amount
 from app.plugins.stripe.errors import StripeCheckoutError
-from app.plugins.stripe.finalizer import SIMULATED_PAYMENT_PREFIX, StripeOrderFinalizer
+from app.plugins.stripe.finalizer import (
+    SIMULATED_PAYMENT_PREFIX,
+    TERMINAL_NON_COMPLETABLE_STATUSES,
+    StripeOrderFinalizer,
+)
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.reconciliation import verify_paid_intent
 from app.plugins.stripe.repository import StripeSessionRepository
@@ -85,6 +89,9 @@ class StripeWalletProcessor:
 
     # ---- payment ---------------------------------------------------------------------
     def start(self, wallet: str, token: str, request: Any, ctx: WalletContext) -> WalletResult:
+        user_id = getattr(ctx.user, "id", None)
+        if not user_id:
+            raise StripeCheckoutError("Authentication required to complete the payment.")
         quote, charge = self._charge(request, ctx)
         sessions = StripeSessionRepository(ctx.session)
         if self._simulate:
@@ -92,7 +99,7 @@ class StripeWalletProcessor:
         else:
             intent = self._create_intent(token_id(token), charge, ctx, wallet)
         tx = sessions.add(StripeCheckoutSessionORM(
-            session_id=intent["id"], user_id=ctx.user.id,
+            session_id=intent["id"], user_id=user_id,
             amount=float(charge.amount), currency=charge.currency,
             base_amount=float(charge.base_amount), base_currency=charge.base_currency,
             exchange_rate=float(charge.exchange_rate), payment_method=WALLET_LABELS.get(wallet, "Stripe"),
@@ -104,6 +111,7 @@ class StripeWalletProcessor:
         try:
             sessions.commit()
         except Exception as exc:
+            ctx.session.rollback()
             logger.error("Failed to persist Stripe wallet session for PaymentIntent %s: %s", intent["id"], exc, exc_info=True)
             if not self._simulate:
                 try:
@@ -120,8 +128,11 @@ class StripeWalletProcessor:
     def confirm(self, wallet: str, reference: str, ctx: WalletContext) -> WalletResult:
         sessions = StripeSessionRepository(ctx.session)
         tx = sessions.get_by_session_id(reference)
-        if tx is None or tx.user_id != ctx.user.id:
+        user_id = getattr(ctx.user, "id", None)
+        if tx is None or tx.user_id is None or not user_id or tx.user_id != user_id:
             raise StripeCheckoutError("Card payment session not found.")
+        if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         if tx.order_id:
             return WalletResult(SUCCEEDED, reference=reference, order_id=tx.order_id,
                                 order_number=getattr(tx.order, "order_number", None))
@@ -129,8 +140,9 @@ class StripeWalletProcessor:
 
     # ---- helpers ------------------------------------------------------------------
     def _create_intent(self, card_token: str, charge: Any, ctx: WalletContext, wallet: str) -> Dict[str, Any]:
+        unit_amount = stripe_unit_amount(charge.amount, charge.currency)
         params = {
-            "amount": stripe_unit_amount(charge.amount, charge.currency),
+            "amount": unit_amount,
             "currency": charge.currency.lower(),
             "payment_method_types": ["card"],
             "payment_method_data": {"type": "card", "card": {"token": card_token}},
@@ -143,7 +155,9 @@ class StripeWalletProcessor:
                 "exchange_rate": str(charge.exchange_rate),
             },
         }
-        idempotency_key = hashlib.sha256(f"{ctx.user.id}:{card_token}".encode()).hexdigest()
+        idempotency_key = hashlib.sha256(
+            f"{ctx.user.id}:{card_token}:{unit_amount}:{charge.currency.upper()}".encode()
+        ).hexdigest()
         try:
             return self._client.create_payment_intent(params, idempotency_key=idempotency_key)
         except StripeAPIError as exc:
@@ -176,7 +190,7 @@ class StripeWalletProcessor:
                 raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
             payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
         else:
-            payment_intent = verify_paid_intent(intent, tx)
+            payment_intent = verify_paid_intent(intent, tx, expected_livemode=self._client.environment == "live")
         finalizer = self._finalizer(ctx)
         tx = finalizer.record_payment(tx, payment_intent)
         order = finalizer.finalize_paid_session(tx, ctx.user)

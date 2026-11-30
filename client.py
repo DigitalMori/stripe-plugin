@@ -109,6 +109,10 @@ class StripeClient:
         return self.secret_key.startswith(("sk_", "rk_"))
 
     @property
+    def is_webhook_configured(self) -> bool:
+        return self.is_configured and bool(self.webhook_secret)
+
+    @property
     def environment(self) -> str:
         return "live" if "_live_" in self.secret_key else "test"
 

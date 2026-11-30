@@ -191,7 +191,9 @@ class StripeCheckoutService:
                 self._revalidate(tx, user)
                 payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
             else:
-                payment_intent = verify_paid_session(self._retrieve(tx.session_id), tx)
+                payment_intent = verify_paid_session(
+                    self._retrieve(tx.session_id), tx, expected_livemode=self._client.environment == "live",
+                )
             tx = self._finalizer.record_payment(tx, payment_intent)
 
         order = self._finalizer.finalize_paid_session(tx, user)
