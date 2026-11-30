@@ -138,6 +138,24 @@ class StripePlugin(BasePlugin):
             for tx in StripeSessionRepository(session).unsettled_of_user(user_id)
         ]
 
+    def removal_blockers(self, session: Session) -> List[str]:
+        """Refuse to disable or uninstall Stripe while payments depend on it (core contract ``PluginRemovalGuard``).
+
+        Disabled, its confirmations and webhooks stop answering; uninstalled, its table (the only record of the
+        payment in ZenShop) is dropped. Money taken without an order would be neither completed nor refunded.
+        """
+        from app.plugins.stripe.repository import StripeSessionRepository
+
+        repo = StripeSessionRepository(session)
+        reasons = [
+            f"Stripe payment {tx.payment_intent_id or tx.session_id} ({tx.status}) has no order and must be completed or refunded first"
+            for tx in repo.unsettled()
+        ]
+        in_progress = len(repo.in_progress())
+        if in_progress:
+            reasons.append(f"{in_progress} Stripe payment(s) started in the last hours may still be completed by the customer")
+        return reasons
+
     def on_user_delete(self, user_id: int, session: Session) -> None:
         """Drop the deleted customer's checkout sessions (and their PII) where the DB did not cascade."""
         from app.plugins.stripe.repository import StripeSessionRepository
