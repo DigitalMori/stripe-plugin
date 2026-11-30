@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
+CHARGE_REFUNDED = "charge.refunded"            # refunds issued outside the checkout (e.g. the Stripe Dashboard)
+DISPUTE_CREATED = "charge.dispute.created"     # chargebacks: the money is withdrawn from the balance
 MAX_PROCESSED_EVENTS = 10_000
 ORPHAN_INTENT_GRACE_SECONDS = 600  # a wallet request saves its record within seconds of the charge
 
@@ -92,6 +94,10 @@ class StripeWebhookHandler:
             self._expire(session)
         elif event_type == INTENT_SUCCEEDED:
             handled = self._settle_intent(session)
+        elif event_type == CHARGE_REFUNDED:
+            self._refunded(session)
+        elif event_type == DISPUTE_CREATED:
+            self._disputed(session)
         if handled:
             _mark_event_processed(event_id, time.time())
             return {"status": "success", "event_type": event_type}
@@ -109,7 +115,8 @@ class StripeWebhookHandler:
         try:
             payment_intent = verify_paid_session(session, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
-            logger.error("Stripe webhook rejected for session %s: payment does not match the snapshot.", tx.session_id)
+            # Stripe says paid, the snapshot disagrees: money is held with no order and no refund.
+            logger.critical("Stripe session %s is paid but does not match the snapshot: no order created. Manual review required.", tx.session_id)
             return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
@@ -141,7 +148,7 @@ class StripeWebhookHandler:
         try:
             payment_intent = verify_paid_intent(intent, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
-            logger.error("Stripe webhook rejected for PaymentIntent %s: payment does not match the snapshot.", tx.session_id)
+            logger.critical("Stripe PaymentIntent %s succeeded but does not match the snapshot: no order created. Manual review required.", tx.session_id)
             return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
@@ -164,3 +171,22 @@ class StripeWebhookHandler:
                 tx.shipping_info = {}
                 tx.customer_notes = None
             self._sessions.commit()
+
+    def _session_of_charge(self, obj: Dict[str, Any]) -> Optional[Any]:
+        payment_intent = obj.get("payment_intent")
+        if isinstance(payment_intent, dict):
+            payment_intent = payment_intent.get("id")
+        if not isinstance(payment_intent, str) or not payment_intent.startswith("pi_"):
+            return None
+        return self._sessions.get_by_payment_intent(payment_intent)
+
+    def _refunded(self, charge: Dict[str, Any]) -> None:
+        tx = self._session_of_charge(charge)
+        if tx is None or tx.status == "REFUNDED":
+            return
+        self._finalizer.payment_refunded(tx, fully=charge.get("refunded") is True)
+
+    def _disputed(self, dispute: Dict[str, Any]) -> None:
+        tx = self._session_of_charge(dispute)
+        if tx is not None:
+            self._finalizer.payment_disputed(tx)

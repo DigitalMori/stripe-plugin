@@ -38,6 +38,18 @@ def _verify_livemode_and_owner(obj: Dict[str, Any], tx: Any, expected_livemode: 
             raise StripeCheckoutError("Invalid response from the payment provider.")
 
 
+def _verify_charge_not_reversed(charge: Any, reference: str) -> None:
+    """An expanded charge that was refunded (even partially) or disputed never settles an order."""
+    if not isinstance(charge, dict):
+        return
+    if charge.get("refunded") is True or (charge.get("amount_refunded") or 0) > 0:
+        logger.warning("Stripe charge of %s was refunded before the order was placed", reference)
+        raise StripeCheckoutError("The payment has already been refunded.")
+    if charge.get("disputed") is True:
+        logger.warning("Stripe charge of %s is disputed", reference)
+        raise StripeCheckoutError("The payment is disputed and cannot be completed.")
+
+
 def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Optional[bool] = None) -> str:
     """Return the PaymentIntent id when ``session`` pays the snapshot ``tx``; raise otherwise."""
     reference = getattr(tx, "session_id", "?")
@@ -65,6 +77,10 @@ def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Opt
     if isinstance(payment_intent, dict):
         if payment_intent.get("refunded") is True or (payment_intent.get("amount_refunded") or 0) > 0:
             raise StripeCheckoutError("The payment has already been refunded.")
+        if "status" in payment_intent and payment_intent.get("status") != "succeeded":
+            logger.warning("Stripe session %s paid but its PaymentIntent is %s", reference, payment_intent.get("status"))
+            raise StripeCheckoutError("The card payment has not been completed.")
+        _verify_charge_not_reversed(payment_intent.get("latest_charge"), reference)
         payment_intent = payment_intent.get("id")
     if not payment_intent:
         raise StripeCheckoutError("Invalid response from the payment provider.")
@@ -82,6 +98,7 @@ def verify_paid_intent(intent: Dict[str, Any], tx: Any, expected_livemode: Optio
         raise StripeCheckoutError("The card payment has not been completed.")
     if intent.get("refunded") is True or (intent.get("amount_refunded") or 0) > 0:
         raise StripeCheckoutError("The payment has already been refunded.")
+    _verify_charge_not_reversed(intent.get("latest_charge"), reference)
     if (intent.get("currency") or "").upper() != (tx.currency or "").upper():
         logger.error("Currency mismatch for Stripe PaymentIntent %s", reference)
         raise StripeCheckoutError("Currency reconciliation failed: the currency does not match the expected order.")

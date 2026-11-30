@@ -4,6 +4,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.collaborators import checkout_quote_service_for, order_repository_for
@@ -184,7 +185,8 @@ async def handle_stripe_webhook(
             raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Webhook payload exceeds maximum allowed size.")
     raw_body = bytes(chunks)
     try:
-        result = handler.handle(raw_body, request.headers.get("stripe-signature", ""))
+        # The handler does blocking DB and Stripe API calls: keep them off the event loop.
+        result = await run_in_threadpool(handler.handle, raw_body, request.headers.get("stripe-signature", ""))
     except StripeSignatureError as exc:
         logger.warning("Stripe webhook rejected: %s", exc)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook signature.")
