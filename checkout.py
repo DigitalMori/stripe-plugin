@@ -21,7 +21,11 @@ from app.core.delivery_methods import DeliveryMethod
 from app.core.exceptions import AuthenticationFailedError, BusinessRuleViolationError, DomainValidationError
 from app.plugins.stripe.client import STRIPE_DECIMALS, StripeAPIError, StripeClient, stripe_unit_amount
 from app.plugins.stripe.errors import StripeCheckoutError, StripeSessionForbiddenError
-from app.plugins.stripe.finalizer import SIMULATED_PAYMENT_PREFIX, StripeOrderFinalizer
+from app.plugins.stripe.finalizer import (
+    SIMULATED_PAYMENT_PREFIX,
+    TERMINAL_NON_COMPLETABLE_STATUSES,
+    StripeOrderFinalizer,
+)
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.reconciliation import verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
@@ -148,6 +152,12 @@ class StripeCheckoutService:
             "amount": str(charge.amount),
             "currency": charge.currency,
             "items": [i.model_dump(mode="json") if hasattr(i, "model_dump") else str(i) for i in request.items],
+            "delivery_method": str(request.delivery_method or ""),
+            "shipping_info": request.model_dump(mode="json", include=set(SHIPPING_FIELDS)),
+            "discount_codes": request.discount_codes or [],
+            "wallet": request.wallet,
+            "success_url": success_url,
+            "cancel_url": cancel_url,
             "bucket": int(self._clock() // 30),
         }, sort_keys=True)
         idempotency_key = hashlib.sha256(idempotency_payload.encode()).hexdigest()
@@ -168,6 +178,8 @@ class StripeCheckoutService:
         if not user or not user.id:
             raise AuthenticationFailedError("Authentication required to complete the order.")
         tx = self._authorized_session(request.session_id, user)
+        if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         already_completed = bool(tx.order_id)
 
         if not tx.payment_intent_id:

@@ -101,7 +101,20 @@ class StripeWalletProcessor:
             discount_codes=getattr(request, "discount_codes", None) or [],
             customer_notes=getattr(request, "customer_notes", None),
         ))
-        sessions.commit()
+        try:
+            sessions.commit()
+        except Exception as exc:
+            logger.error("Failed to persist Stripe wallet session for PaymentIntent %s: %s", intent["id"], exc, exc_info=True)
+            if not self._simulate:
+                try:
+                    self._client.create_refund(intent["id"], idempotency_key=f"auto_refund_orphan_{intent['id']}")
+                    logger.warning("Issued orphan auto-refund for PaymentIntent %s after DB commit failure.", intent["id"])
+                except Exception as refund_exc:
+                    logger.critical(
+                        "Orphan auto-refund FAILED for PaymentIntent %s after DB commit failure: %s. Manual refund required.",
+                        intent["id"], refund_exc, exc_info=True,
+                    )
+            raise StripeCheckoutError("An error occurred while recording the payment. Please try again.") from exc
         return self._outcome(intent, tx, ctx)
 
     def confirm(self, wallet: str, reference: str, ctx: WalletContext) -> WalletResult:

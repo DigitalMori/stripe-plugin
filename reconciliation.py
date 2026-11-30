@@ -49,6 +49,8 @@ def verify_paid_intent(intent: Dict[str, Any], tx: Any) -> str:
         raise StripeCheckoutError("Invalid response from the payment provider.")
     if intent.get("status") != "succeeded":
         raise StripeCheckoutError("The card payment has not been completed.")
+    if intent.get("refunded") is True or (intent.get("amount_refunded") or 0) > 0:
+        raise StripeCheckoutError("The payment has already been refunded.")
     if (intent.get("currency") or "").upper() != (tx.currency or "").upper():
         logger.error("Currency mismatch for Stripe PaymentIntent %s", reference)
         raise StripeCheckoutError("Currency reconciliation failed: the currency does not match the expected order.")
