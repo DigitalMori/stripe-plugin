@@ -74,6 +74,19 @@ class StripeSessionRepository:
             )
         return int(updated or 0)
 
+    def unsettled(self) -> List[StripeCheckoutSessionORM]:
+        """Every session whose money was taken but that has neither an order nor a refund."""
+        return self.db.query(StripeCheckoutSessionORM).filter(StripeCheckoutSessionORM.status.in_(UNSETTLED_PAID_STATUSES)).all()
+
+    def in_progress(self, max_age_seconds: int = 3660) -> List[StripeCheckoutSessionORM]:
+        """Sessions started recently and not finished: the customer may be paying right now."""
+        since = utc_now() - timedelta(seconds=max_age_seconds)
+        return (
+            self.db.query(StripeCheckoutSessionORM)
+            .filter(StripeCheckoutSessionORM.status == "CREATED", StripeCheckoutSessionORM.created_at >= since)
+            .all()
+        )
+
     def unsettled_of_user(self, user_id: int) -> List[StripeCheckoutSessionORM]:
         """Sessions of ``user_id`` whose money was taken but that have neither an order nor a refund."""
         return (
