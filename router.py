@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.collaborators import checkout_quote_service_for, order_repository_for
 from app.core.config import settings
 from app.core.permissions import get_storefront_user
-from app.core.rate_limit import InMemoryRateLimiter, checkout_limiter
+from app.core.rate_limit import checkout_limiter
 from app.db.session import get_db
 from app.plugins.stripe.checkout import StripeCheckoutService
 from app.plugins.stripe.client import StripeClient, StripeSignatureError, stripe_client_from_settings
@@ -31,7 +31,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/stripe", tags=["Plugin: Stripe"])
 
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
-stripe_webhook_limiter = InMemoryRateLimiter(requests_limit=120, window_seconds=60, name="stripe_webhook")
+
+
+def _simulation_allowed(app_settings: Any) -> bool:
+    """Allow payment simulation only outside production and when explicitly permitted (or DEBUG in dev)."""
+    env = str(getattr(app_settings, "ENVIRONMENT", "") or "").lower()
+    if env in ("prod", "production"):
+        return False
+    explicit = getattr(app_settings, "ALLOW_PAYMENT_SIMULATION", None)
+    if explicit is not None:
+        return bool(explicit)
+    return bool(getattr(app_settings, "DEBUG", False))
 
 
 def get_stripe_client(store: IStoreSettingsProvider = Depends(get_store_settings_provider)) -> StripeClient:
@@ -50,6 +60,7 @@ def get_stripe_order_finalizer(
         order_lookup=orders.get,
         order_by_payment_reference=orders.find_by_payment_reference,
         environment=client.environment,
+        refund_payment=lambda pi: client.create_refund(pi, idempotency_key=f"auto_refund_{pi}"),
     )
 
 
@@ -67,7 +78,7 @@ def get_stripe_checkout_service(
         charges=presentment,
         finalizer=finalizer,
         store_name=getattr(store.get_or_create_settings(), "store_name", "") or "ZenShop",
-        allow_simulation=bool(settings.DEBUG),
+        allow_simulation=_simulation_allowed(settings),
     )
 
 
@@ -142,10 +153,11 @@ def confirm_stripe_session(
     purchasing_policy: IPurchasingPolicy = Depends(get_purchasing_policy),
 ) -> Dict[str, Any]:
     purchasing_policy.assert_purchases_enabled()
+    ensure_email_verified(current_user)
     return checkout.confirm_session(payload, current_user)
 
 
-@router.post("/webhook", summary="Receive signed Stripe webhook events", dependencies=[Depends(stripe_webhook_limiter)])
+@router.post("/webhook", summary="Receive signed Stripe webhook events")
 async def handle_stripe_webhook(
     request: Request,
     handler: StripeWebhookHandler = Depends(get_stripe_webhook_handler),

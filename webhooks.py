@@ -1,9 +1,11 @@
 """Signed Stripe webhooks: settle paid Checkout Sessions exactly like the browser confirmation does."""
 
 import logging
+import threading
+import time
 from typing import Any, Callable, Dict, Optional
 
-from app.plugins.stripe.client import StripeClient
+from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeClient
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.finalizer import StripeOrderFinalizer
 from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
@@ -15,6 +17,24 @@ logger = logging.getLogger(__name__)
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
+
+_PROCESSED_EVENTS: Dict[str, float] = {}
+_PROCESSED_EVENTS_LOCK = threading.Lock()
+
+
+def _is_duplicate_event(event_id: str, now: float) -> bool:
+    """Return True if ``event_id`` was already processed within the webhook tolerance window."""
+    if not event_id:
+        return False
+    cutoff = now - WEBHOOK_TOLERANCE_SECONDS
+    with _PROCESSED_EVENTS_LOCK:
+        stale = [eid for eid, ts in _PROCESSED_EVENTS.items() if ts < cutoff]
+        for eid in stale:
+            del _PROCESSED_EVENTS[eid]
+        if event_id in _PROCESSED_EVENTS:
+            return True
+        _PROCESSED_EVENTS[event_id] = now
+        return False
 
 
 class StripeWebhookHandler:
@@ -34,6 +54,16 @@ class StripeWebhookHandler:
         """Verify the signature (raises ``StripeSignatureError``), then settle idempotently."""
         event = self._client.construct_event(payload, signature_header)
         event_type = event.get("type", "")
+        expected_livemode = self._client.environment == "live"
+        if "livemode" in event and bool(event["livemode"]) != expected_livemode:
+            logger.warning(
+                "Stripe webhook rejected: livemode=%s does not match client environment=%s",
+                event.get("livemode"), self._client.environment,
+            )
+            return {"status": "ignored", "event_type": event_type}
+        event_id = str(event.get("id") or "")
+        if _is_duplicate_event(event_id, time.time()):
+            return {"status": "duplicate", "event_type": event_type}
         session = ((event.get("data") or {}).get("object")) or {}
         if event_type in PAID_EVENTS:
             self._settle(session)

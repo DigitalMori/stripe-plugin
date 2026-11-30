@@ -9,11 +9,7 @@
                         showStorefrontToast({{ _('Confirming the card payment...') | tojson }}, true);
                     }
 
-                    const customerToken = (document.cookie.match(/(?:^|;\s*)zenshop_customer_token=([^;]+)/) || [])[1];
                     const headers = { 'Content-Type': 'application/json' };
-                    if (customerToken) {
-                        headers['Authorization'] = `Bearer ${customerToken}`;
-                    }
 
                     try {
                         const res = await fetch('/api/v1/plugins/stripe/confirm', {

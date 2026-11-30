@@ -11,6 +11,7 @@ To verify in Stripe's test mode before production: the token -> PaymentIntent pa
 (``payment_method_data[card][token]``) is the one described for the Google Pay API direct integration.
 """
 
+import hashlib
 import json
 import logging
 import uuid
@@ -129,8 +130,9 @@ class StripeWalletProcessor:
                 "exchange_rate": str(charge.exchange_rate),
             },
         }
+        idempotency_key = hashlib.sha256(f"{ctx.user.id}:{card_token}".encode()).hexdigest()
         try:
-            return self._client.create_payment_intent(params, idempotency_key=uuid.uuid4().hex)
+            return self._client.create_payment_intent(params, idempotency_key=idempotency_key)
         except StripeAPIError as exc:
             logger.warning("Stripe wallet payment refused: %s (status %s)", exc, exc.status_code)
             decline = (exc.details or {}).get("message") if exc.status_code == 402 else None
@@ -138,6 +140,8 @@ class StripeWalletProcessor:
 
     def _retrieve(self, intent_id: str) -> Dict[str, Any]:
         if intent_id.startswith(SIMULATED_INTENT_PREFIX):
+            if not self._simulate:
+                raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
             return {"id": intent_id, "status": "succeeded"}
         try:
             return self._client.retrieve_payment_intent(intent_id)
@@ -155,6 +159,8 @@ class StripeWalletProcessor:
         if status != "succeeded":
             return WalletResult(FAILED, reference=tx.session_id, message="The payment was not completed.")
         if tx.session_id.startswith(SIMULATED_INTENT_PREFIX):
+            if not self._simulate:
+                raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
             payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
         else:
             payment_intent = verify_paid_intent(intent, tx)
@@ -170,6 +176,7 @@ class StripeWalletProcessor:
         return StripeOrderFinalizer(
             sessions=StripeSessionRepository(ctx.session), orders=ctx.orders, order_lookup=orders.get,
             order_by_payment_reference=orders.find_by_payment_reference, environment=self._client.environment,
+            refund_payment=lambda pi: self._client.create_refund(pi, idempotency_key=f"auto_refund_{pi}"),
         )
 
 

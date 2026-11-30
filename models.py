@@ -1,6 +1,6 @@
 """Stripe Checkout sessions: immutable snapshot of what is charged and of the order to create."""
 
-from sqlalchemy import JSON, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.orm import relationship
 
 from app.core.utils import utc_now
@@ -14,12 +14,12 @@ class StripeCheckoutSessionORM(Base):
     session_id = Column(String(255), unique=True, nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     # What Stripe charges (customer presentment currency) ...
-    amount = Column(Float, nullable=False)
+    amount = Column(Numeric(12, 2), nullable=False)
     currency = Column(String(3), nullable=False)
     # ... and the authoritative store-currency total it was converted from.
-    base_amount = Column(Float, nullable=False)
+    base_amount = Column(Numeric(12, 2), nullable=False)
     base_currency = Column(String(3), nullable=False)
-    exchange_rate = Column(Float, nullable=False, default=1.0)
+    exchange_rate = Column(Numeric(18, 8), nullable=False, default=1.0)
     payment_method = Column(String(50), nullable=False, default="Stripe")  # "Stripe" / "Google Pay (Stripe)"
     status = Column(String(30), nullable=False, default="CREATED")  # CREATED, PAID, COMPLETED, EXPIRED, REFUND_PENDING
     cart_items = Column(JSON, nullable=False, default=list)
