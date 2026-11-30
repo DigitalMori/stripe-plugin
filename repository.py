@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # one duplicates what its order already stores. PAID / REFUND_PENDING keep it: they still need recovery.
 PII_RETENTION = timedelta(days=30)
 REDACTABLE_STATUSES = ("CREATED", "EXPIRED", "COMPLETED", "REFUNDED")
+UNSETTLED_PAID_STATUSES = ("PAID", "REFUND_PENDING")
 PII_REDACTION_INTERVAL_SECONDS = 3600
 _last_redaction = 0.0
 _redaction_lock = threading.Lock()
@@ -60,6 +61,20 @@ class StripeSessionRepository:
             .update({"shipping_info": {}, "customer_notes": None}, synchronize_session=False)
         )
         return int(updated or 0)
+
+    def delete_of_user(self, user_id: int) -> int:
+        """Remove the sessions of a deleted user that the database did not cascade (SQLite without FKs).
+
+        A captured payment still waiting for its order or refund is reported: once the account is gone
+        nobody can complete it, so it needs a manual refund.
+        """
+        query = self.db.query(StripeCheckoutSessionORM).filter(StripeCheckoutSessionORM.user_id == user_id)
+        for tx in query.filter(StripeCheckoutSessionORM.status.in_(UNSETTLED_PAID_STATUSES)):
+            logger.critical(
+                "Deleted user %s had Stripe session %s (%s, PaymentIntent %s) paid but not settled. Manual refund required.",
+                user_id, tx.session_id, tx.status, tx.payment_intent_id,
+            )
+        return int(query.delete(synchronize_session=False) or 0)
 
     def add(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM:
         self.db.add(tx)

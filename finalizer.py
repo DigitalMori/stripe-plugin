@@ -29,11 +29,14 @@ STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is 
 STATUS_EXPIRED = "EXPIRED"
 STATUS_REFUND_PENDING = "REFUND_PENDING"
 STATUS_REFUNDED = "REFUNDED"
-TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED})
+STATUS_DISPUTED = "DISPUTED"    # chargeback opened before any order existed: it must never get one
+TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_DISPUTED})
 # Order statuses whose goods have not left the store yet: a refund/dispute can still stop fulfilment.
 UNFULFILLED_ORDER_STATUSES = frozenset({"pending", "processing"})
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"
 AMOUNT_TOLERANCE = Decimal("0.01")
+# CreateOrderPayload.customer_notes limit: the payment prefix plus the customer's notes must fit in it.
+MAX_ORDER_NOTES_LENGTH = 2000
 
 
 class IOrderPlacement(Protocol):
@@ -145,8 +148,14 @@ class StripeOrderFinalizer:
         self._hold_order(tx, "cancelled", "fully refunded")
 
     def payment_disputed(self, tx: StripeCheckoutSessionORM) -> None:
-        """A chargeback was opened: put an unshipped order back to pending until the dispute is resolved."""
+        """A chargeback was opened: put an unshipped order back to pending until the dispute is resolved.
+
+        Without an order yet, the session can no longer be completed: neither the browser confirmation
+        nor a later webhook may turn disputed money into an order.
+        """
         tx = self._sessions.lock(tx)
+        if not tx.order_id and tx.status not in TERMINAL_NON_COMPLETABLE_STATUSES:
+            tx.status = STATUS_DISPUTED
         self._sessions.commit()
         self._hold_order(tx, "pending", "disputed (chargeback)")
 
@@ -180,8 +189,9 @@ class StripeOrderFinalizer:
         self._sessions.commit()
 
     def _place_order(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> Any:
-        payload = self._order_payload(tx)
         try:
+            # Built inside the try: a payload the core rejects must refund the payment, not strand it.
+            payload = self._order_payload(tx)
             new_order = self._orders.create_order(payload=payload, current_user=user, trusted_payment=True)
         except Exception as exc:
             logger.error("Internal order registration failed after Stripe payment %s: %s", tx.payment_intent_id, exc, exc_info=True)
@@ -251,6 +261,11 @@ class StripeOrderFinalizer:
             payment_method=tx.payment_method or "Stripe",
             payment_reference=tx.payment_intent_id,
             discount_codes=tx.discount_codes or None,
-            customer_notes=f"{prefix} {tx.customer_notes or ''}".strip(),
+            customer_notes=_order_notes(prefix, tx.customer_notes),
             charge=order_charge_of(tx),
         )
+
+
+def _order_notes(prefix: str, notes: Optional[str]) -> str:
+    """The payment prefix followed by the customer's notes, truncated to the order notes limit."""
+    return f"{prefix} {notes or ''}".strip()[:MAX_ORDER_NOTES_LENGTH]

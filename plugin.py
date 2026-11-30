@@ -124,3 +124,15 @@ class StripePlugin(BasePlugin):
 
     def on_enable(self, session: Session) -> None:
         pass
+
+    def on_user_delete(self, user_id: int, session: Session) -> None:
+        """Drop the deleted customer's checkout sessions (and their PII) where the DB did not cascade."""
+        from app.plugins.stripe.repository import StripeSessionRepository
+
+        repo = StripeSessionRepository(session)
+        try:
+            repo.delete_of_user(user_id)
+            repo.commit()
+        except Exception:
+            repo.rollback()
+            raise

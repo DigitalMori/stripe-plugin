@@ -204,7 +204,10 @@ def test_stripe_unconfigured_requires_simulation():
 def test_stripe_webhook_settles_paid_session():
     tx = _stripe_tx()
     svc, client, sessions, orders = _stripe(tx=tx)
-    real_client = StripeClient(secret_key="sk_test_x", webhook_secret="whsec_abc")
+    import httpx
+    # Settlement reads the session back from the Stripe API (here a local fake), never the event snapshot.
+    real_client = StripeClient(secret_key="sk_test_x", webhook_secret="whsec_abc",
+                               transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=_paid_session())))
     handler = StripeWebhookHandler(real_client, sessions, svc._finalizer, user_loader=lambda _id: SimpleNamespace(id=7))
     body = json.dumps({"type": "checkout.session.completed", "data": {"object": _paid_session()}}).encode()
     import time as _time
