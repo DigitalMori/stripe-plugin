@@ -39,6 +39,7 @@ class CreateStripeSessionRequest(BaseModel):
         description="Currency the customer wants to pay in; honoured only when enabled by the store",
     )
     wallet: Literal["card", "google_pay"] = Field(default="card", description="Button the customer used")
+    locale: Optional[str] = Field(default=None, max_length=10, description="Checkout UI locale (e.g. it, de, fr, es, en)")
     success_path: Optional[str] = Field(default=None, max_length=300)
     cancel_path: Optional[str] = Field(default=None, max_length=300)
 

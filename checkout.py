@@ -11,6 +11,7 @@ Security invariants (mirroring PayPal):
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import time
@@ -74,7 +75,26 @@ class ICheckoutQuoter(Protocol):
         self, items: Any, discount_codes: Any = None, user_id: Optional[int] = None,
         delivery_method: DeliveryMethod = DeliveryMethod.SHIPPING,
         shipping_country: Optional[str] = None, billing_country: Optional[str] = None,
+        shipping_postal_code: Optional[str] = None,
     ) -> CheckoutQuote: ...
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+        return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return False
+
+
+_STRIPE_LOCALES = frozenset({"auto", "de", "en", "es", "fr", "it", "nl", "pl", "pt", "ro", "sv"})
+
+
+def _stripe_locale(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    code = str(raw).strip().lower().split("-")[0].split("_")[0]
+    return code if code in _STRIPE_LOCALES else None
 
 
 class IChargeQuoter(Protocol):
@@ -111,11 +131,15 @@ class StripeCheckoutService:
             raise AuthenticationFailedError("Authentication required to start a card payment.")
         # The countries decide where the sale is taxed (OSS, exports): the charged amount must be the
         # same VAT-inclusive total that order placement computes, or the order is held for review.
-        quote = self._quoter.quote(
-            request.items, request.discount_codes, user_id=user.id,
-            delivery_method=DeliveryMethod.coerce(request.delivery_method),
-            shipping_country=request.shipping_country, billing_country=request.billing_country,
-        )
+        quote_kwargs: Dict[str, Any] = {
+            "user_id": user.id,
+            "delivery_method": DeliveryMethod.coerce(request.delivery_method),
+            "shipping_country": request.shipping_country,
+            "billing_country": request.billing_country,
+        }
+        if _supports_kwarg(self._quoter.quote, "shipping_postal_code"):
+            quote_kwargs["shipping_postal_code"] = getattr(request, "shipping_postal_code", None)
+        quote = self._quoter.quote(request.items, request.discount_codes, **quote_kwargs)
         charge = self._charges.charge(quote.total, request.currency, None, STRIPE_DECIMALS)
         if stripe_unit_amount(charge.amount, charge.currency) <= 0:
             raise StripeCheckoutError("The order total must be greater than zero to pay by card.")
@@ -188,6 +212,9 @@ class StripeCheckoutService:
             },
             "payment_intent_data": {"metadata": {"zenshop_user_id": user.id}},
         }
+        stripe_locale = _stripe_locale(getattr(request, "locale", None))
+        if stripe_locale:
+            params["locale"] = stripe_locale
         idempotency_payload = json.dumps({
             "user_id": user.id,
             "amount": str(charge.amount),
@@ -273,12 +300,15 @@ class StripeCheckoutService:
                                  size_value=i.get("size_value"), quantity=i["quantity"]) for i in tx.cart_items or []]
         try:
             shipping = tx.shipping_info or {}
-            self._quoter.quote(
-                items, tx.discount_codes or None, user_id=user.id,
-                delivery_method=DeliveryMethod.coerce(shipping.get("delivery_method")),
-                shipping_country=shipping.get("shipping_country"),
-                billing_country=shipping.get("billing_country"),
-            )
+            reval_kwargs: Dict[str, Any] = {
+                "user_id": user.id,
+                "delivery_method": DeliveryMethod.coerce(shipping.get("delivery_method")),
+                "shipping_country": shipping.get("shipping_country"),
+                "billing_country": shipping.get("billing_country"),
+            }
+            if _supports_kwarg(self._quoter.quote, "shipping_postal_code"):
+                reval_kwargs["shipping_postal_code"] = shipping.get("shipping_postal_code")
+            self._quoter.quote(items, tx.discount_codes or None, **reval_kwargs)
         except (DomainValidationError, BusinessRuleViolationError) as exc:
             raise StripeCheckoutError(str(exc)) from exc
 
