@@ -26,8 +26,10 @@ logger = logging.getLogger(__name__)
 
 STATUS_PAID = "PAID"            # money taken by Stripe, ZenShop order not yet created
 STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is set)
+STATUS_EXPIRED = "EXPIRED"
 STATUS_REFUND_PENDING = "REFUND_PENDING"
 STATUS_REFUNDED = "REFUNDED"
+TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED})
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"
 AMOUNT_TOLERANCE = Decimal("0.01")
 
@@ -64,6 +66,8 @@ class StripeOrderFinalizer:
     def record_payment(self, tx: StripeCheckoutSessionORM, payment_intent_id: str) -> StripeCheckoutSessionORM:
         """Durably note that Stripe took the money, before any order is created."""
         tx = self._sessions.lock(tx)
+        if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         if tx.status != STATUS_COMPLETED:
             tx.status = STATUS_PAID
             tx.payment_intent_id = payment_intent_id
@@ -73,6 +77,8 @@ class StripeOrderFinalizer:
     def finalize_paid_session(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> Any:
         """Return the order of a paid session, creating it at most once."""
         tx = self._sessions.lock(tx)
+        if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         if not tx.payment_intent_id:
             raise StripeCheckoutError("The card payment has not been completed.")
         existing = self._existing_order(tx)

@@ -33,15 +33,15 @@ router = APIRouter(prefix="/stripe", tags=["Plugin: Stripe"])
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 
 
+_DEV_ENVIRONMENTS = frozenset({"dev", "development", "local", "test", "testing"})
+
+
 def _simulation_allowed(app_settings: Any) -> bool:
-    """Allow payment simulation only outside production and when explicitly permitted (or DEBUG in dev)."""
-    env = str(getattr(app_settings, "ENVIRONMENT", "") or "").lower()
-    if env in ("prod", "production"):
+    """Allow payment simulation only in explicit dev/test environments when explicitly permitted."""
+    env = str(getattr(app_settings, "ENVIRONMENT", "") or "").strip().lower()
+    if env not in _DEV_ENVIRONMENTS:
         return False
-    explicit = getattr(app_settings, "ALLOW_PAYMENT_SIMULATION", None)
-    if explicit is not None:
-        return bool(explicit)
-    return bool(getattr(app_settings, "DEBUG", False))
+    return bool(getattr(app_settings, "ALLOW_PAYMENT_SIMULATION", False))
 
 
 def get_stripe_client(store: IStoreSettingsProvider = Depends(get_store_settings_provider)) -> StripeClient:
@@ -98,7 +98,7 @@ def get_stripe_webhook_handler(
 
 def _same_origin_url(request: Request, candidate: Optional[str], default_path: str) -> str:
     """Path/query of the candidate on the trusted store origin (prevents open redirects)."""
-    from urllib.parse import urlsplit
+    from urllib.parse import parse_qsl, urlencode, urlsplit
     from app.core.security import get_safe_base_url
 
     base = get_safe_base_url(request).rstrip("/")
@@ -106,7 +106,11 @@ def _same_origin_url(request: Request, candidate: Optional[str], default_path: s
     if candidate and isinstance(candidate, str):
         parts = urlsplit(candidate.strip())
         if parts.path.startswith("/") and not parts.path.startswith("//"):
-            path = parts.path + (f"?{parts.query}" if parts.query else "")
+            filtered_query = urlencode([
+                (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                if k not in ("stripe_return", "session_id")
+            ])
+            path = parts.path + (f"?{filtered_query}" if filtered_query else "")
     return f"{base}{path}"
 
 
@@ -165,9 +169,12 @@ async def handle_stripe_webhook(
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BODY_BYTES:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Webhook payload exceeds maximum allowed size.")
-    raw_body = await request.body()
-    if len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Webhook payload exceeds maximum allowed size.")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks.extend(chunk)
+        if len(chunks) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Webhook payload exceeds maximum allowed size.")
+    raw_body = bytes(chunks)
     try:
         return handler.handle(raw_body, request.headers.get("stripe-signature", ""))
     except StripeSignatureError as exc:

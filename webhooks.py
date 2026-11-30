@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, Optional
 
 from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeClient
 from app.plugins.stripe.errors import StripeCheckoutError
-from app.plugins.stripe.finalizer import StripeOrderFinalizer
+from app.plugins.stripe.finalizer import TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
 from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
 from app.schemas.user import UserInternal
@@ -31,10 +31,15 @@ def _is_duplicate_event(event_id: str, now: float) -> bool:
         stale = [eid for eid, ts in _PROCESSED_EVENTS.items() if ts < cutoff]
         for eid in stale:
             del _PROCESSED_EVENTS[eid]
-        if event_id in _PROCESSED_EVENTS:
-            return True
+        return event_id in _PROCESSED_EVENTS
+
+
+def _mark_event_processed(event_id: str, now: float) -> None:
+    """Record ``event_id`` as processed after handling completes."""
+    if not event_id:
+        return
+    with _PROCESSED_EVENTS_LOCK:
         _PROCESSED_EVENTS[event_id] = now
-        return False
 
 
 class StripeWebhookHandler:
@@ -65,60 +70,69 @@ class StripeWebhookHandler:
         if _is_duplicate_event(event_id, time.time()):
             return {"status": "duplicate", "event_type": event_type}
         session = ((event.get("data") or {}).get("object")) or {}
+        handled = True
         if event_type in PAID_EVENTS:
-            self._settle(session)
+            handled = self._settle(session)
         elif event_type == EXPIRED_EVENT:
             self._expire(session)
         elif event_type == INTENT_SUCCEEDED:
-            self._settle_intent(session)
+            handled = self._settle_intent(session)
+        if handled:
+            _mark_event_processed(event_id, time.time())
         return {"status": "success", "event_type": event_type}
 
-    def _settle(self, session: Dict[str, Any]) -> None:
+    def _settle(self, session: Dict[str, Any]) -> bool:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
         if tx is None:
             logger.warning("Stripe webhook for unknown checkout session %s", session.get("id"))
-            return
-        if tx.order_id:
-            return  # already settled
+            return True
+        if tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            return True  # already settled or terminal (refunded/expired)
         if session.get("payment_status") != "paid":
-            return  # async methods (e.g. SEPA) settle on async_payment_succeeded
+            return True  # async methods (e.g. SEPA) settle on async_payment_succeeded
         try:
             payment_intent = verify_paid_session(session, tx)
         except StripeCheckoutError:
             logger.error("Stripe webhook rejected for session %s: payment does not match the snapshot.", tx.session_id)
-            return
+            return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
         if user is None:
             logger.error("Stripe session %s paid but its owner cannot be resolved; order left for manual review.", tx.session_id)
-            return
+            return False
         try:
             self._finalizer.finalize_paid_session(tx, user)
+            return True
         except StripeCheckoutError:
             logger.error("Stripe session %s paid but the order could not be created yet.", tx.session_id)
+            return tx.status in TERMINAL_NON_COMPLETABLE_STATUSES
 
-    def _settle_intent(self, intent: Dict[str, Any]) -> None:
+    def _settle_intent(self, intent: Dict[str, Any]) -> bool:
         """A wallet PaymentIntent succeeded (e.g. after 3-D Secure, even if the browser never came back)."""
         tx = self._sessions.get_by_session_id(str(intent.get("id") or ""))
-        if tx is None or tx.order_id:
-            return  # a Checkout Session's intent (settled by its session events) or already settled
+        if tx is None or tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            return True  # a Checkout Session's intent, already settled, or terminal
         try:
             payment_intent = verify_paid_intent(intent, tx)
         except StripeCheckoutError:
             logger.error("Stripe webhook rejected for PaymentIntent %s: payment does not match the snapshot.", tx.session_id)
-            return
+            return True
         tx = self._finalizer.record_payment(tx, payment_intent)
         user = self._user_loader(tx.user_id) if tx.user_id else None
         if user is None:
             logger.error("Stripe PaymentIntent %s paid but its owner cannot be resolved; order left for manual review.", tx.session_id)
-            return
+            return False
         try:
             self._finalizer.finalize_paid_session(tx, user)
+            return True
         except StripeCheckoutError:
             logger.error("Stripe PaymentIntent %s paid but the order could not be created yet.", tx.session_id)
+            return tx.status in TERMINAL_NON_COMPLETABLE_STATUSES
 
     def _expire(self, session: Dict[str, Any]) -> None:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
-        if tx is not None and tx.status == "CREATED":
-            tx.status = "EXPIRED"
+        if tx is not None:
+            tx = self._sessions.lock(tx)
+            if tx.status == "CREATED":
+                tx.status = "EXPIRED"
             self._sessions.commit()
