@@ -24,7 +24,7 @@ class StripePlugin(BasePlugin):
 
     id = "stripe"
     name = "Stripe Payments"
-    version = "2.3.0"
+    version = "2.4.0"
     description = "Stripe Checkout for cards and wallets, charged in the customer's currency; processes Google Pay tokens for the Google Pay plugin."
     author = "ZenShop Team"
     provides_payment_method = True
