@@ -10,6 +10,8 @@ Security invariants (mirroring PayPal):
 - provider error details are logged, never returned to the client.
 """
 
+import hashlib
+import json
 import logging
 import time
 import uuid
@@ -141,8 +143,16 @@ class StripeCheckoutService:
             },
             "payment_intent_data": {"metadata": {"zenshop_user_id": user.id}},
         }
+        idempotency_payload = json.dumps({
+            "user_id": user.id,
+            "amount": str(charge.amount),
+            "currency": charge.currency,
+            "items": [i.model_dump(mode="json") if hasattr(i, "model_dump") else str(i) for i in request.items],
+            "bucket": int(self._clock() // 30),
+        }, sort_keys=True)
+        idempotency_key = hashlib.sha256(idempotency_payload.encode()).hexdigest()
         try:
-            data = self._client.create_checkout_session(params, idempotency_key=uuid.uuid4().hex)
+            data = self._client.create_checkout_session(params, idempotency_key=idempotency_key)
         except StripeAPIError as exc:
             logger.error("Stripe session creation failed: %s (status: %s, details: %s)", exc, exc.status_code, exc.details)
             if (exc.details or {}).get("code") == "amount_too_small":
@@ -195,8 +205,13 @@ class StripeCheckoutService:
         items = [SimpleNamespace(product_id=i["product_id"], variant_id=i.get("variant_id"),
                                  size_value=i.get("size_value"), quantity=i["quantity"]) for i in tx.cart_items or []]
         try:
-            self._quoter.quote(items, tx.discount_codes or None, user_id=user.id,
-                               delivery_method=DeliveryMethod.coerce((tx.shipping_info or {}).get("delivery_method")))
+            shipping = tx.shipping_info or {}
+            self._quoter.quote(
+                items, tx.discount_codes or None, user_id=user.id,
+                delivery_method=DeliveryMethod.coerce(shipping.get("delivery_method")),
+                shipping_country=shipping.get("shipping_country"),
+                billing_country=shipping.get("billing_country"),
+            )
         except (DomainValidationError, BusinessRuleViolationError) as exc:
             raise StripeCheckoutError(str(exc)) from exc
 

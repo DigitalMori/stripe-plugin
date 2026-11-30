@@ -155,11 +155,13 @@ class StripeClient:
         from urllib.parse import quote
         return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}")
 
-    def create_refund(self, payment_intent: str, amount_units: Optional[int] = None) -> Dict[str, Any]:
+    def create_refund(
+        self, payment_intent: str, amount_units: Optional[int] = None, idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         params: Dict[str, Any] = {"payment_intent": payment_intent}
         if amount_units:
             params["amount"] = amount_units
-        return self._request("POST", "/refunds", params)
+        return self._request("POST", "/refunds", params, idempotency_key=idempotency_key)
 
     def construct_event(
         self, payload: bytes, signature_header: str, clock: Callable[[], float] = time.time,

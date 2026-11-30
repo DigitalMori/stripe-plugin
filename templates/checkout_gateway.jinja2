@@ -24,6 +24,9 @@
                                 throw new Error(ctx.translateApiError(session.detail) || {{ _('Error starting the card payment.') | tojson }});
                             }
                             if (session.url) {
+                                if (!session.url.startsWith('https://checkout.stripe.com/')) {
+                                    throw new Error({{ _('Invalid checkout redirect URL.') | tojson }});
+                                }
                                 window.location.href = session.url;
                                 return true;
                             }

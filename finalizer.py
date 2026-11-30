@@ -8,6 +8,7 @@ Invariants (same as PayPal):
 """
 
 import logging
+from decimal import Decimal
 from typing import Any, Callable, Optional, Protocol
 
 from app.plugins.stripe.errors import StripeCheckoutError
@@ -25,8 +26,10 @@ logger = logging.getLogger(__name__)
 
 STATUS_PAID = "PAID"            # money taken by Stripe, ZenShop order not yet created
 STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is set)
+STATUS_REFUND_PENDING = "REFUND_PENDING"
+STATUS_REFUNDED = "REFUNDED"
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"
-AMOUNT_TOLERANCE = 0.01
+AMOUNT_TOLERANCE = Decimal("0.01")
 
 
 class IOrderPlacement(Protocol):
@@ -49,12 +52,14 @@ class StripeOrderFinalizer:
         order_lookup: Callable[[int], Optional[Any]],
         order_by_payment_reference: Callable[[str], Optional[Any]],
         environment: str,
+        refund_payment: Optional[Callable[[str], Any]] = None,
     ):
         self._sessions = sessions
         self._orders = orders
         self._order_lookup = order_lookup
         self._order_by_payment_reference = order_by_payment_reference
         self._environment = environment
+        self._refund_payment = refund_payment
 
     def record_payment(self, tx: StripeCheckoutSessionORM, payment_intent_id: str) -> StripeCheckoutSessionORM:
         """Durably note that Stripe took the money, before any order is created."""
@@ -95,8 +100,9 @@ class StripeOrderFinalizer:
         try:
             new_order = self._orders.create_order(payload=payload, current_user=user, trusted_payment=True)
             # SECURITY: processing only when the order total matches what was paid (base currency).
-            order_total = float(getattr(new_order, "total_amount", 0.0) or 0.0)
-            if abs(order_total - base_amount_of(tx)) <= AMOUNT_TOLERANCE:
+            order_total = Decimal(str(getattr(new_order, "total_amount", 0) or 0))
+            expected_base = Decimal(str(base_amount_of(tx)))
+            if abs(order_total - expected_base) <= AMOUNT_TOLERANCE:
                 self._orders.update_status(order_id=new_order.id, new_status="processing", current_user=user)
             else:
                 logger.error(
@@ -105,10 +111,28 @@ class StripeOrderFinalizer:
                 )
         except Exception as exc:
             logger.error("Internal order registration failed after Stripe payment %s: %s", tx.payment_intent_id, exc, exc_info=True)
-            tx.status = "REFUND_PENDING"
+            refunded = self._try_auto_refund(tx)
+            tx.status = STATUS_REFUNDED if refunded else STATUS_REFUND_PENDING
             self._sessions.commit()
+            if refunded:
+                raise StripeCheckoutError("An error occurred while recording the order. Your payment has been automatically refunded.")
             raise StripeCheckoutError("An error occurred while recording the order.")
         return new_order
+
+    def _try_auto_refund(self, tx: StripeCheckoutSessionORM) -> bool:
+        """Attempt an automatic Stripe refund when order creation fails after payment capture."""
+        if not self._refund_payment or not tx.payment_intent_id or tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX):
+            return False
+        try:
+            self._refund_payment(tx.payment_intent_id)
+            logger.warning("Automatic Stripe refund issued for PaymentIntent %s (session %s).", tx.payment_intent_id, tx.session_id)
+            return True
+        except Exception as refund_exc:
+            logger.critical(
+                "Automatic Stripe refund FAILED for PaymentIntent %s (session %s): %s. Manual refund required.",
+                tx.payment_intent_id, tx.session_id, refund_exc, exc_info=True,
+            )
+            return False
 
     def _order_payload(self, tx: StripeCheckoutSessionORM) -> CreateOrderPayload:
         if not tx.cart_items:

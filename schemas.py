@@ -1,5 +1,6 @@
 """Request/response models of the Stripe plugin API."""
 
+import re
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
@@ -45,6 +46,16 @@ class CreateStripeSessionRequest(BaseModel):
     @classmethod
     def _iso_country(cls, value):
         return iso_country_or_none(value)
+
+    @field_validator("shipping_email", mode="before")
+    @classmethod
+    def _valid_email(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        email = str(value).strip()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+            raise ValueError("Invalid shipping_email format")
+        return email
 
 
 class ConfirmStripeSessionRequest(BaseModel):

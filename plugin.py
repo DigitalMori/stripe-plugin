@@ -32,8 +32,9 @@ class StripePlugin(BasePlugin):
     def get_wallet_processor(self, settings: Dict[str, Any]) -> Optional[Any]:
         """Charges Google Pay tokens (core contract ``app.core.wallets``); None until Stripe is configured."""
         from app.core.config import settings as app_settings
+        from app.plugins.stripe.router import _simulation_allowed
         from app.plugins.stripe.wallet import stripe_wallet_processor
-        return stripe_wallet_processor(settings, allow_simulation=bool(app_settings.DEBUG))
+        return stripe_wallet_processor(settings, allow_simulation=_simulation_allowed(app_settings))
 
     def get_storefront_csp_sources(self) -> Dict[str, List[str]]:
         """Stripe.js, loaded only for the 3-D Secure step of a wallet payment."""
@@ -78,14 +79,14 @@ class StripePlugin(BasePlugin):
             {
                 "key": "stripe_secret_key",
                 "label": N_("Stripe Secret Key"),
-                "type": "text",
+                "type": "password",
                 "default": "",
                 "description": N_("Enter your Stripe Secret Key (sk_test_... or sk_live_...)."),
             },
             {
                 "key": "stripe_webhook_secret",
                 "label": N_("Stripe Webhook Signing Secret"),
-                "type": "text",
+                "type": "password",
                 "default": "",
                 "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded and checkout.session.expired."),
             },
