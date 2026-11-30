@@ -306,3 +306,162 @@ def test_sec10_same_origin_url_blocks_dot_traversal_and_webhook_signals_retry():
     sig = hmac.new(b"whsec_test", f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
     result = handler.handle(payload, f"t={ts},v1={sig}")
     assert result["status"] == "retry"
+
+
+# ---- R4 security assessment regression tests (R4-01 .. R4-06) ----
+
+def _paid_tx(**overrides):
+    values = dict(session_id="cs_r4_1", user_id=7, status="PAID", payment_intent_id="pi_r4_1", order_id=None,
+                  amount=30.0, currency="EUR", base_amount=30.0, base_currency="EUR", exchange_rate=1.0,
+                  payment_method="Stripe", cart_items=[{"product_id": 1, "quantity": 1}],
+                  shipping_info={}, discount_codes=[], customer_notes=None)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_r4_01_no_refund_when_order_was_committed_before_create_order_failed():
+    """R4-01: create_order committed the order, then raised: keep the order, never refund the payment."""
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.finalizer import STATUS_COMPLETED, StripeOrderFinalizer
+
+    tx = _paid_tx()
+    sessions = MagicMock()
+    sessions.lock.side_effect = lambda t: t
+    committed_order = SimpleNamespace(id=42, order_number="ORD-42", total_amount=30.0)
+    lookups = iter([None, committed_order])  # before placement: none; after the failure: committed
+    orders = MagicMock()
+    orders.create_order.side_effect = RuntimeError("post-commit reload failed")
+    refund = MagicMock()
+    finalizer = StripeOrderFinalizer(sessions, orders, lambda _id: None, lambda _ref: next(lookups),
+                                     environment="test", refund_payment=refund)
+
+    order = finalizer.finalize_paid_session(tx, SimpleNamespace(id=7))
+
+    assert order is committed_order
+    refund.assert_not_called()
+    sessions.rollback.assert_called_once()
+    assert tx.status == STATUS_COMPLETED and tx.order_id == 42
+    orders.update_status.assert_called_once_with(order_id=42, new_status="processing", current_user=SimpleNamespace(id=7))
+
+
+def test_r4_01_refund_still_issued_when_no_order_exists():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.finalizer import STATUS_REFUNDED, StripeOrderFinalizer
+
+    tx = _paid_tx()
+    sessions = MagicMock()
+    sessions.lock.side_effect = lambda t: t
+    orders = MagicMock()
+    orders.create_order.side_effect = RuntimeError("out of stock")
+    refund = MagicMock()
+    finalizer = StripeOrderFinalizer(sessions, orders, lambda _id: None, lambda _ref: None,
+                                     environment="test", refund_payment=refund)
+    with pytest.raises(StripeCheckoutError, match="automatically refunded"):
+        finalizer.finalize_paid_session(tx, SimpleNamespace(id=7))
+    refund.assert_called_once_with("pi_r4_1")
+    assert tx.status == STATUS_REFUNDED
+
+
+def test_r4_02_stale_unpaid_sessions_lose_their_pii_periodically():
+    """R4-02: abandoned snapshots older than the retention are redacted; paid ones are kept."""
+    from datetime import timedelta
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import app.db.models  # noqa: F401
+    from app.core.utils import utc_now
+    from app.db.base import Base
+    from app.plugins.stripe import repository as repo_mod
+    from app.plugins.stripe.models import StripeCheckoutSessionORM
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with sessionmaker(bind=engine)() as db:
+        old = utc_now() - repo_mod.PII_RETENTION - timedelta(days=1)
+
+        def row(sid, status, created):
+            return StripeCheckoutSessionORM(session_id=sid, user_id=7, amount=1, currency="EUR", base_amount=1,
+                                            base_currency="EUR", status=status, cart_items=[], created_at=created,
+                                            shipping_info={"shipping_name": "Mario"}, customer_notes="note")
+        db.add_all([row("cs_old", "CREATED", old), row("cs_paid", "COMPLETED", old), row("cs_new", "CREATED", utc_now())])
+        db.commit()
+
+        repo_mod._last_redaction = 0.0
+        repo = repo_mod.StripeSessionRepository(db)
+        assert repo_mod.redact_stale_pii_periodically(repo, clock=lambda: 1000.0) == 1
+        assert repo_mod.redact_stale_pii_periodically(repo, clock=lambda: 1001.0) == 0  # throttled
+        db.expire_all()
+        by_id = {r.session_id: r for r in db.query(StripeCheckoutSessionORM)}
+        assert by_id["cs_old"].shipping_info == {} and by_id["cs_old"].customer_notes is None
+        assert by_id["cs_paid"].shipping_info == {"shipping_name": "Mario"}
+        assert by_id["cs_new"].customer_notes == "note"
+
+
+def test_r4_03_orphan_intent_is_cancelled_not_refunded_when_unpaid():
+    """R4-03: an orphan wallet PaymentIntent waiting for 3-D Secure is cancelled (a refund would fail)."""
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.wallet import release_orphan_intent
+
+    client = MagicMock()
+    release_orphan_intent(client, {"id": "pi_o1", "status": "requires_action"})
+    client.cancel_payment_intent.assert_called_once()
+    client.create_refund.assert_not_called()
+
+    client = MagicMock()
+    release_orphan_intent(client, {"id": "pi_o2", "status": "succeeded"})
+    client.create_refund.assert_called_once()
+    client.cancel_payment_intent.assert_not_called()
+
+
+def test_r4_03_webhook_refunds_old_orphan_wallet_intent_and_defers_fresh_one():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe import webhooks
+
+    client = MagicMock(environment="test")
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = None
+    handler = webhooks.StripeWebhookHandler(client, sessions, MagicMock(), user_loader=lambda _uid: None)
+    now = int(time.time())
+    fresh = {"id": "pi_f", "status": "succeeded", "created": now, "metadata": {"wallet": "google_pay"}}
+    assert handler._settle_intent(fresh) is False
+    client.create_refund.assert_not_called()
+
+    old = dict(fresh, id="pi_old", created=now - webhooks.ORPHAN_INTENT_GRACE_SECONDS - 5)
+    assert handler._settle_intent(old) is True
+    client.create_refund.assert_called_once()
+
+    checkout_intent = {"id": "pi_cs", "status": "succeeded", "created": now - 9999, "metadata": {"zenshop_user_id": "7"}}
+    assert handler._settle_intent(checkout_intent) is True
+    assert client.create_refund.call_count == 1
+
+
+def test_r4_04_non_ascii_signature_is_rejected_not_crashing():
+    """R4-04: a non-ASCII v1 value raises StripeSignatureError (400), not TypeError (500)."""
+    client = StripeClient(secret_key="sk_test_1", webhook_secret="whsec_test")
+    ts = str(int(time.time()))
+    with pytest.raises(StripeSignatureError, match="mismatch"):
+        client.construct_event(b'{"id":"evt_1"}', f"t={ts},v1=é" + "a" * 63)
+
+
+def test_r4_05_three_decimal_currencies_round_to_a_multiple_of_ten():
+    """R4-05: KWD & co. are quoted at 2 decimals so Stripe's units end in 0 and fit Numeric(12, 2)."""
+    from app.plugins.stripe.client import STRIPE_DECIMALS, stripe_exponent, stripe_unit_amount
+
+    assert STRIPE_DECIMALS["KWD"] == 2 and stripe_exponent("KWD") == 3
+    assert stripe_unit_amount("12.34", "KWD") == 12340
+
+
+def test_r4_06_lookup_failures_log_only_sanitized_details(caplog):
+    """R4-06: provider error messages are not written to the logs on lookups."""
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.checkout import StripeCheckoutService
+
+    client = MagicMock()
+    client.retrieve_checkout_session.side_effect = StripeAPIError(
+        "Stripe API error: customer john@example.com", status_code=404,
+        details={"code": "resource_missing", "message": "customer john@example.com"},
+    )
+    svc = StripeCheckoutService(client, MagicMock(), MagicMock(), MagicMock(), MagicMock(), "Zen", allow_simulation=False)
+    with pytest.raises(StripeCheckoutError):
+        svc._retrieve("cs_test_1")
+    assert "john@example.com" not in caplog.text and "resource_missing" in caplog.text

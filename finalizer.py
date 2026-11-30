@@ -44,6 +44,7 @@ class IOrderPlacement(Protocol):
 class ISessionStore(Protocol):
     def lock(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM: ...
     def commit(self) -> None: ...
+    def rollback(self) -> None: ...
 
 
 class StripeOrderFinalizer:
@@ -115,13 +116,28 @@ class StripeOrderFinalizer:
             new_order = self._orders.create_order(payload=payload, current_user=user, trusted_payment=True)
         except Exception as exc:
             logger.error("Internal order registration failed after Stripe payment %s: %s", tx.payment_intent_id, exc, exc_info=True)
+            # create_order commits the order before reloading/publishing it: a failure after that commit
+            # must not refund a payment whose order already exists (goods would ship unpaid).
+            rollback = getattr(self._sessions, "rollback", None)
+            if callable(rollback):
+                rollback()
+            tx = self._sessions.lock(tx)
+            committed = self._order_by_payment_reference(tx.payment_intent_id)
+            if committed is not None:
+                logger.warning(
+                    "Order %s was committed for Stripe payment %s despite the error; keeping it, no refund issued.",
+                    getattr(committed, "order_number", committed.id), tx.payment_intent_id,
+                )
+                return self._mark_processing_if_matching(tx, committed, user)
             refunded = self._try_auto_refund(tx)
             tx.status = STATUS_REFUNDED if refunded else STATUS_REFUND_PENDING
             self._sessions.commit()
             if refunded:
                 raise StripeCheckoutError("An error occurred while recording the order. Your payment has been automatically refunded.")
             raise StripeCheckoutError("An error occurred while recording the order.")
+        return self._mark_processing_if_matching(tx, new_order, user)
 
+    def _mark_processing_if_matching(self, tx: StripeCheckoutSessionORM, new_order: Any, user: UserInternal) -> Any:
         # SECURITY: processing only when the order total matches what was paid (base currency).
         order_total = Decimal(str(getattr(new_order, "total_amount", 0) or 0))
         expected_base = Decimal(str(base_amount_of(tx)))

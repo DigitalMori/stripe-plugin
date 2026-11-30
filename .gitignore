@@ -1,2 +1,6 @@
 # Local knowledge graph (graphify): never part of the plugin package
 graphify-out/
+
+# Python bytecode: build artefacts, never versioned
+__pycache__/
+*.py[cod]
