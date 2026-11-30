@@ -27,10 +27,14 @@ STRIPE_ZERO_DECIMAL = frozenset({
 })
 # docs.stripe.com/currencies#special-cases: ISK is charged in whole units but sent as two-decimal.
 _STRIPE_WHOLE_UNITS_AS_TWO_DECIMAL = frozenset({"ISK"})
-# Rounding the charge quote must use so that the quoted amount is exactly what Stripe charges.
+# docs.stripe.com/currencies#three-decimal: sent with 3 decimals, but the last digit must be 0.
+_STRIPE_THREE_DECIMAL = frozenset({"BHD", "JOD", "KWD", "OMR", "TND"})
+# Rounding the charge quote must use so that the quoted amount is exactly what Stripe charges
+# (and fits the Numeric(12, 2) snapshot columns).
 STRIPE_DECIMALS: Mapping[str, int] = {
     **{code: 0 for code in STRIPE_ZERO_DECIMAL},
     **{code: 0 for code in _STRIPE_WHOLE_UNITS_AS_TWO_DECIMAL},
+    **{code: 2 for code in _STRIPE_THREE_DECIMAL},
 }
 WEBHOOK_TOLERANCE_SECONDS = 300
 
@@ -52,6 +56,8 @@ def stripe_exponent(currency: str) -> int:
         return 0
     if code in _STRIPE_WHOLE_UNITS_AS_TWO_DECIMAL:
         return 2
+    if code in _STRIPE_THREE_DECIMAL:
+        return 3
     return get_currency(code).minor_units
 
 
@@ -184,6 +190,12 @@ class StripeClient:
         from urllib.parse import quote
         return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}")
 
+    def cancel_payment_intent(self, payment_intent_id: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        from urllib.parse import quote
+        return self._request(
+            "POST", f"/payment_intents/{quote(payment_intent_id, safe='')}/cancel", {}, idempotency_key=idempotency_key,
+        )
+
     def create_refund(
         self, payment_intent: str, amount_units: Optional[int] = None, idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -218,7 +230,8 @@ class StripeClient:
             raise StripeSignatureError("Malformed Stripe-Signature header")
         signed = f"{timestamp}.".encode() + payload
         expected = hmac.new(self.webhook_secret.encode(), signed, hashlib.sha256).hexdigest()
-        if not any(hmac.compare_digest(expected, sig) for sig in signatures):
+        # compare_digest raises TypeError on non-ASCII str: such a signature can never match anyway.
+        if not any(sig.isascii() and hmac.compare_digest(expected, sig) for sig in signatures):
             raise StripeSignatureError("Stripe signature mismatch")
         if abs(clock() - int(timestamp)) > tolerance:
             raise StripeSignatureError("Stripe webhook timestamp outside the tolerance window")

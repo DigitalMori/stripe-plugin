@@ -1,11 +1,23 @@
 """Persistence of Stripe checkout sessions (the plugin owns its table)."""
 
-from datetime import datetime
-from typing import Optional
+import logging
+import threading
+import time
+from datetime import datetime, timedelta
+from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
+from app.core.utils import utc_now
 from app.plugins.stripe.models import StripeCheckoutSessionORM
+
+logger = logging.getLogger(__name__)
+
+# Checkout Sessions expire within 24 hours: an unpaid snapshot older than this only holds PII.
+PII_RETENTION = timedelta(days=30)
+PII_REDACTION_INTERVAL_SECONDS = 3600
+_last_redaction = 0.0
+_redaction_lock = threading.Lock()
 
 
 class StripeSessionRepository:
@@ -46,3 +58,26 @@ class StripeSessionRepository:
 
     def rollback(self) -> None:
         self.db.rollback()
+
+
+def redact_stale_pii_periodically(
+    repo: StripeSessionRepository, clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Run ``redact_stale_pii`` at most once per interval per process (no scheduler in the core).
+
+    Never fails the caller: a redaction error is logged and rolled back.
+    """
+    global _last_redaction
+    now = clock()
+    with _redaction_lock:
+        if _last_redaction and now - _last_redaction < PII_REDACTION_INTERVAL_SECONDS:
+            return 0
+        _last_redaction = now
+    try:
+        count = repo.redact_stale_pii(utc_now() - PII_RETENTION)
+        repo.commit()
+        return count
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.error("Stripe PII redaction failed: %s", exc)
+        repo.rollback()
+        return 0

@@ -34,7 +34,7 @@ from app.plugins.stripe.finalizer import (
 )
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.reconciliation import verify_paid_intent
-from app.plugins.stripe.repository import StripeSessionRepository
+from app.plugins.stripe.repository import StripeSessionRepository, redact_stale_pii_periodically
 from app.services.checkout.payment_session import SHIPPING_FIELDS
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,34 @@ def token_id(token: str) -> str:
     if not isinstance(value, str) or not value.startswith("tok_") or len(value) > 255:
         raise StripeCheckoutError("The wallet returned an invalid payment token.")
     return value
+
+
+# PaymentIntent states that hold no captured money yet and can still be cancelled.
+_CANCELLABLE_STATUSES = frozenset({"requires_payment_method", "requires_confirmation", "requires_action", "requires_capture"})
+
+
+def release_orphan_intent(client: StripeClient, intent: Dict[str, Any]) -> None:
+    """Undo a wallet PaymentIntent that has no ZenShop record: refund it if charged, cancel it otherwise.
+
+    A refund of an intent still in ``requires_action`` fails and leaves it payable (3-D Secure can
+    still complete it); cancelling closes it for good.
+    """
+    intent_id = str(intent.get("id") or "")
+    status = intent.get("status")
+    try:
+        if status == "succeeded":
+            client.create_refund(intent_id, idempotency_key=f"auto_refund_orphan_{intent_id}")
+            logger.warning("Issued orphan auto-refund for PaymentIntent %s.", intent_id)
+        elif status in _CANCELLABLE_STATUSES:
+            client.cancel_payment_intent(intent_id, idempotency_key=f"auto_cancel_orphan_{intent_id}")
+            logger.warning("Cancelled orphan PaymentIntent %s (status %s).", intent_id, status)
+        elif status != "canceled":
+            logger.critical("Orphan PaymentIntent %s in status %s cannot be released automatically. Manual review required.", intent_id, status)
+    except Exception as release_exc:
+        logger.critical(
+            "Releasing orphan PaymentIntent %s (status %s) FAILED: %s. Manual refund required.",
+            intent_id, status, release_exc, exc_info=True,
+        )
 
 
 class StripeWalletProcessor:
@@ -101,6 +129,7 @@ class StripeWalletProcessor:
             raise StripeCheckoutError("Authentication required to complete the payment.")
         quote, charge = self._charge(request, ctx)
         sessions = StripeSessionRepository(ctx.session)
+        redact_stale_pii_periodically(sessions)
         if self._simulate:
             intent = {"id": f"{SIMULATED_INTENT_PREFIX}{uuid.uuid4().hex}", "status": "succeeded"}
         else:
@@ -135,14 +164,7 @@ class StripeWalletProcessor:
                 return self._outcome(intent, existing, ctx)
             logger.error("Failed to persist Stripe wallet session for PaymentIntent %s: %s", intent["id"], exc, exc_info=True)
             if not self._simulate:
-                try:
-                    self._client.create_refund(intent["id"], idempotency_key=f"auto_refund_orphan_{intent['id']}")
-                    logger.warning("Issued orphan auto-refund for PaymentIntent %s after DB commit failure.", intent["id"])
-                except Exception as refund_exc:
-                    logger.critical(
-                        "Orphan auto-refund FAILED for PaymentIntent %s after DB commit failure: %s. Manual refund required.",
-                        intent["id"], refund_exc, exc_info=True,
-                    )
+                release_orphan_intent(self._client, intent)
             raise StripeCheckoutError("An error occurred while recording the payment. Please try again.") from exc
         return self._outcome(intent, tx, ctx)
 
@@ -198,7 +220,10 @@ class StripeWalletProcessor:
         try:
             return self._client.retrieve_payment_intent(intent_id)
         except StripeAPIError as exc:
-            logger.error("Stripe PaymentIntent lookup failed for %s: %s", intent_id, exc)
+            logger.error(
+                "Stripe PaymentIntent lookup failed for %s (status: %s, details: %s)",
+                intent_id, exc.status_code, sanitize_stripe_error(exc.details),
+            )
             raise StripeCheckoutError("Unable to verify the card payment. Please try again.")
 
     def _outcome(self, intent: Dict[str, Any], tx: StripeCheckoutSessionORM, ctx: WalletContext) -> WalletResult:

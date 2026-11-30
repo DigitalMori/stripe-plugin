@@ -37,7 +37,7 @@ from app.plugins.stripe.finalizer import (
 )
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.reconciliation import verify_paid_session
-from app.plugins.stripe.repository import StripeSessionRepository
+from app.plugins.stripe.repository import StripeSessionRepository, redact_stale_pii_periodically
 from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripeSessionRequest
 from app.schemas.user import UserInternal
 from app.services.checkout import CheckoutQuote
@@ -116,6 +116,8 @@ class StripeCheckoutService:
         if stripe_unit_amount(charge.amount, charge.currency) <= 0:
             raise StripeCheckoutError("The order total must be greater than zero to pay by card.")
 
+        if isinstance(self._sessions, StripeSessionRepository):
+            redact_stale_pii_periodically(self._sessions)
         session_id, checkout_url, simulated = self._start_provider_session(charge, request, user, success_url, cancel_url)
         self._sessions.add(StripeCheckoutSessionORM(
             session_id=session_id,
@@ -284,5 +286,8 @@ class StripeCheckoutService:
         try:
             return self._client.retrieve_checkout_session(session_id)
         except StripeAPIError as exc:
-            logger.error("Stripe session lookup failed for %s: %s (status: %s)", session_id, exc, exc.status_code)
+            logger.error(
+                "Stripe session lookup failed for %s (status: %s, details: %s)",
+                session_id, exc.status_code, sanitize_stripe_error(exc.details),
+            )
             raise StripeCheckoutError("Unable to verify the card payment. Please try again.")

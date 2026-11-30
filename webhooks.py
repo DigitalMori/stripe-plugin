@@ -19,6 +19,7 @@ PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_suc
 EXPIRED_EVENT = "checkout.session.expired"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
 MAX_PROCESSED_EVENTS = 10_000
+ORPHAN_INTENT_GRACE_SECONDS = 600  # a wallet request saves its record within seconds of the charge
 
 _PROCESSED_EVENTS: "OrderedDict[str, float]" = OrderedDict()
 _PROCESSED_EVENTS_LOCK = threading.Lock()
@@ -125,8 +126,18 @@ class StripeWebhookHandler:
     def _settle_intent(self, intent: Dict[str, Any]) -> bool:
         """A wallet PaymentIntent succeeded (e.g. after 3-D Secure, even if the browser never came back)."""
         tx = self._sessions.get_by_session_id(str(intent.get("id") or ""))
-        if tx is None or tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
-            return True  # a Checkout Session's intent, already settled, or terminal
+        if tx is None:
+            if (intent.get("metadata") or {}).get("wallet"):
+                created = intent.get("created")
+                if not isinstance(created, int) or time.time() - created < ORPHAN_INTENT_GRACE_SECONDS:
+                    return False  # the wallet request may still be saving its record: let Stripe retry later
+                # A wallet charge whose record was never saved: nobody can ever get an order for it.
+                logger.error("Stripe wallet PaymentIntent %s succeeded without a ZenShop record; refunding.", intent.get("id"))
+                from app.plugins.stripe.wallet import release_orphan_intent
+                release_orphan_intent(self._client, intent)
+            return True  # otherwise a Checkout Session's intent (settled by checkout.session.* events)
+        if tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
+            return True  # already settled or terminal
         try:
             payment_intent = verify_paid_intent(intent, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
