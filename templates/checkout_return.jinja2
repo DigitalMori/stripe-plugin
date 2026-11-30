@@ -32,7 +32,7 @@
                         localStorage.removeItem('zenshop_discount_codes');
                         window.dispatchEvent(new Event('zenshop:cart-updated'));
                         if (typeof showStorefrontToast === 'function') {
-                            showStorefrontToast(`${data.payment_method || 'Stripe'}: {{ _('Order') | tojson }} ${data.order_number} {{ _('paid and confirmed successfully!') | tojson }}`, true);
+                            showStorefrontToast(`${data.payment_method || 'Stripe'}: ${ {{ _('Order') | tojson }} } ${data.order_number} ${ {{ _('paid and confirmed successfully!') | tojson }} }`, true);
                         }
                         setTimeout(() => { window.location.href = '/profile'; }, 1500);
                     } catch (err) {

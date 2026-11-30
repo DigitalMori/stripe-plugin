@@ -42,7 +42,7 @@
                                 localStorage.removeItem('zenshop_cart');
                                 localStorage.removeItem('zenshop_discount_codes');
                                 window.dispatchEvent(new Event('zenshop:cart-updated'));
-                                ctx.toast(`${label} (${ {{ _('Simulation') | tojson }} }): {{ _('Order') | tojson }} ${result.order_number} {{ _('confirmed successfully!') | tojson }}`, true);
+                                ctx.toast(`${label} (${ {{ _('Simulation') | tojson }} }): ${ {{ _('Order') | tojson }} } ${result.order_number} ${ {{ _('confirmed successfully!') | tojson }} }`, true);
                                 setTimeout(() => { window.location.href = '/profile'; }, 1200);
                                 return true;
                             }

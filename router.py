@@ -104,13 +104,21 @@ def _same_origin_url(request: Request, candidate: Optional[str], default_path: s
     base = get_safe_base_url(request).rstrip("/")
     path = default_path
     if candidate and isinstance(candidate, str):
-        parts = urlsplit(candidate.strip())
-        if parts.path.startswith("/") and not parts.path.startswith("//"):
-            filtered_query = urlencode([
-                (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-                if k not in ("stripe_return", "session_id")
-            ])
-            path = parts.path + (f"?{filtered_query}" if filtered_query else "")
+        raw = candidate.strip()
+        if "\\" not in raw and not any(ord(c) < 32 or ord(c) == 127 for c in raw):
+            parts = urlsplit(raw)
+            if (
+                not parts.scheme
+                and not parts.netloc
+                and parts.path.startswith("/")
+                and not parts.path.startswith("//")
+                and ".." not in parts.path.split("/")
+            ):
+                filtered_query = urlencode([
+                    (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                    if k not in ("stripe_return", "session_id")
+                ])
+                path = parts.path + (f"?{filtered_query}" if filtered_query else "")
     return f"{base}{path}"
 
 
@@ -176,7 +184,10 @@ async def handle_stripe_webhook(
             raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Webhook payload exceeds maximum allowed size.")
     raw_body = bytes(chunks)
     try:
-        return handler.handle(raw_body, request.headers.get("stripe-signature", ""))
+        result = handler.handle(raw_body, request.headers.get("stripe-signature", ""))
     except StripeSignatureError as exc:
         logger.warning("Stripe webhook rejected: %s", exc)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Stripe webhook signature.")
+    if result.get("status") == "retry":
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Webhook processing deferred; please retry.")
+    return result

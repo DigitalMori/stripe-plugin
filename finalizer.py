@@ -65,6 +65,10 @@ class StripeOrderFinalizer:
 
     def record_payment(self, tx: StripeCheckoutSessionORM, payment_intent_id: str) -> StripeCheckoutSessionORM:
         """Durably note that Stripe took the money, before any order is created."""
+        if self._environment == "live" and (
+            payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX) or str(tx.session_id or "").startswith("sim_")
+        ):
+            raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
         tx = self._sessions.lock(tx)
         if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
@@ -81,6 +85,10 @@ class StripeOrderFinalizer:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         if not tx.payment_intent_id:
             raise StripeCheckoutError("The card payment has not been completed.")
+        if self._environment == "live" and (
+            tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX) or str(tx.session_id or "").startswith("sim_")
+        ):
+            raise StripeCheckoutError("Simulated payments are not enabled in the current environment.")
         existing = self._existing_order(tx)
         if existing is not None:
             self._complete(tx, existing.id)
