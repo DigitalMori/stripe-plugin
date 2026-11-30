@@ -537,7 +537,11 @@ def test_r5_01_webhook_routes_refund_and_dispute_events_by_payment_intent():
     from unittest.mock import MagicMock
     from app.plugins.stripe.webhooks import StripeWebhookHandler
 
-    client = StripeClient(secret_key="sk_test_1", webhook_secret="whsec_test")
+    # Stripe's current objects (R7 / L-06: refunds and disputes are read again before they apply).
+    client = _api_client({
+        "ch_1": {"id": "ch_1", "payment_intent": "pi_r4_1", "refunded": True, "amount_refunded": 1000},
+        "dp_1": {"id": "dp_1", "charge": "ch_1", "payment_intent": "pi_r4_1"},
+    })
     tx = _paid_tx(status="COMPLETED", order_id=42)
     sessions = MagicMock()
     sessions.get_by_payment_intent.side_effect = lambda pi: tx if pi == "pi_r4_1" else None
@@ -890,3 +894,84 @@ def test_r6_05_orphan_release_only_touches_zenshop_wallet_intents():
     client.create_refund.assert_not_called()
     client.cancel_payment_intent.assert_not_called()
     client.retrieve_payment_intent.assert_called_once_with("pi_forged")  # foreign: filtered before any API call
+
+
+
+# ---- 2026-11-30 combined assessment (core + plugins) ------------------------------------
+
+def _refund_dispute_handler(objects, status_code=200):
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.webhooks import StripeWebhookHandler
+
+    tx = _paid_tx(status="COMPLETED", order_id=42)
+    sessions = MagicMock()
+    sessions.get_by_payment_intent.side_effect = lambda pi: tx if pi == "pi_l06" else None
+    finalizer = MagicMock()
+    client = _api_client(objects, status_code=status_code)
+    return StripeWebhookHandler(client, sessions, finalizer, user_loader=lambda _uid: None), finalizer
+
+
+def test_l06_refund_event_not_confirmed_by_stripe_changes_nothing():
+    """A forged charge.refunded (leaked whsec_) for a charge Stripe reports as not refunded is ignored."""
+    handler, finalizer = _refund_dispute_handler({"ch_l06": {"id": "ch_l06", "payment_intent": "pi_l06", "refunded": False, "amount_refunded": 0}})
+    payload, sig = _signed(b"whsec_test", {"id": "evt_l06a", "type": "charge.refunded", "livemode": False,
+                                           "data": {"object": {"id": "ch_l06", "payment_intent": "pi_l06", "refunded": True}}})
+    assert handler.handle(payload, sig)["status"] == "success"
+    finalizer.payment_refunded.assert_not_called()
+
+
+def test_l06_partial_refund_uses_stripe_current_state():
+    handler, finalizer = _refund_dispute_handler({"ch_l06": {"id": "ch_l06", "payment_intent": "pi_l06", "refunded": False, "amount_refunded": 300}})
+    payload, sig = _signed(b"whsec_test", {"id": "evt_l06b", "type": "charge.refunded", "livemode": False,
+                                           "data": {"object": {"id": "ch_l06", "payment_intent": "pi_l06", "refunded": True}}})
+    handler.handle(payload, sig)
+    assert finalizer.payment_refunded.call_args.kwargs == {"fully": False}
+
+
+def test_l06_unknown_dispute_is_ignored_and_stripe_outage_retries():
+    handler, finalizer = _refund_dispute_handler({})
+    payload, sig = _signed(b"whsec_test", {"id": "evt_l06c", "type": "charge.dispute.created", "livemode": False,
+                                           "data": {"object": {"id": "dp_forged", "payment_intent": "pi_l06"}}})
+    assert handler.handle(payload, sig)["status"] == "retry"  # 404 from Stripe: never trust the snapshot
+    finalizer.payment_disputed.assert_not_called()
+
+
+def test_l04_test_key_is_disabled_on_a_production_store():
+    from app.plugins.stripe.client import build_stripe_client, usable_secret_key
+    from app.plugins.stripe.wallet import stripe_wallet_processor
+
+    production = SimpleNamespace(is_production=True)
+    staging = SimpleNamespace(is_production=False)
+    assert usable_secret_key("sk_test_abc", production) == ""
+    assert usable_secret_key("rk_test_abc", production) == ""
+    assert usable_secret_key("sk_live_abc", production) == "sk_live_abc"
+    assert usable_secret_key("sk_test_abc", staging) == "sk_test_abc"
+    assert build_stripe_client({"stripe_secret_key": "sk_test_abc"}, production).is_configured is False
+    assert build_stripe_client({"stripe_secret_key": "sk_live_abc"}, production).environment == "live"
+
+
+def test_l01_customer_with_an_unsettled_payment_cannot_be_deleted():
+    from unittest.mock import MagicMock
+    from app.plugins.stripe.plugin import StripePlugin
+
+    session = MagicMock()
+    paid = SimpleNamespace(session_id="cs_l01", payment_intent_id="pi_l01", status="PAID")
+    session.query.return_value.filter.return_value.all.return_value = [paid]
+    reasons = StripePlugin().user_deletion_blockers(7, session)
+    assert len(reasons) == 1 and "pi_l01" in reasons[0] and "refunded" in reasons[0]
+    session.query.return_value.filter.return_value.all.return_value = []
+    assert StripePlugin().user_deletion_blockers(7, session) == []
+
+
+def test_l02_disputed_sessions_are_redacted_after_the_dispute_period():
+    from app.plugins.stripe.repository import DISPUTE_PII_RETENTION, LATE_REDACTABLE_STATUSES, PII_RETENTION
+
+    assert "DISPUTED" in LATE_REDACTABLE_STATUSES and DISPUTE_PII_RETENTION > PII_RETENTION
+
+
+def test_i01_simulation_follows_the_core_flag():
+    from app.plugins.stripe.router import _simulation_allowed
+
+    assert _simulation_allowed(SimpleNamespace(payment_simulation_allowed=False, ENVIRONMENT="test", ALLOW_PAYMENT_SIMULATION=True)) is False
+    assert _simulation_allowed(SimpleNamespace(payment_simulation_allowed=True)) is True
+    assert _simulation_allowed(SimpleNamespace(ENVIRONMENT="staging", ALLOW_PAYMENT_SIMULATION=True)) is False

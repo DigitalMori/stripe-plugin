@@ -38,7 +38,13 @@ _DEV_ENVIRONMENTS = frozenset({"dev", "development", "local", "test", "testing"}
 
 
 def _simulation_allowed(app_settings: Any) -> bool:
-    """Allow payment simulation only in explicit dev/test environments when explicitly permitted."""
+    """Allow payment simulation only in explicit dev/test environments when explicitly permitted.
+
+    Uses the core's ``payment_simulation_allowed`` (ALLOW_PAYMENT_SIMULATION) when the core has it.
+    """
+    allowed = getattr(app_settings, "payment_simulation_allowed", None)
+    if isinstance(allowed, bool):
+        return allowed
     env = str(getattr(app_settings, "ENVIRONMENT", "") or "").strip().lower()
     if env not in _DEV_ENVIRONMENTS:
         return False

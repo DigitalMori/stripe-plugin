@@ -196,6 +196,16 @@ class StripeClient:
         from urllib.parse import quote
         return self._request("GET", f"/payment_intents/{quote(payment_intent_id, safe='')}?{_EXPAND_INTENT_CHARGE}")
 
+    def retrieve_charge(self, charge_id: str) -> Dict[str, Any]:
+        """The charge as Stripe holds it now (refund state included)."""
+        from urllib.parse import quote
+        return self._request("GET", f"/charges/{quote(charge_id, safe='')}")
+
+    def retrieve_dispute(self, dispute_id: str) -> Dict[str, Any]:
+        """The dispute as Stripe holds it now (its charge and PaymentIntent)."""
+        from urllib.parse import quote
+        return self._request("GET", f"/disputes/{quote(dispute_id, safe='')}")
+
     def cancel_payment_intent(self, payment_intent_id: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         from urllib.parse import quote
         return self._request(
@@ -250,13 +260,37 @@ class StripeClient:
         return parsed
 
 
-def stripe_client_from_settings(settings_orm: Any) -> StripeClient:
+def usable_secret_key(secret_key: str, app_settings: Any = None) -> str:
+    """The secret key this deployment may charge with.
+
+    A production store never takes test-mode payments: test cards are public, so anyone could pay with
+    them and receive real goods. There a test key counts as not configured ("").
+    """
+    key = (secret_key or "").strip()
+    if not key.startswith(("sk_", "rk_")) or key.startswith(("sk_live_", "rk_live_")):
+        return key
+    if app_settings is None:
+        from app.core.config import settings as app_settings
+    if bool(getattr(app_settings, "is_production", False)):
+        logger.error("Stripe has a test-mode secret key on a production store: card payments are disabled.")
+        return ""
+    return key
+
+
+def build_stripe_client(extra: Mapping[str, Any], app_settings: Any = None) -> StripeClient:
+    """A StripeClient for the decrypted plugin fields ``extra`` of the store settings."""
+    return StripeClient(
+        secret_key=usable_secret_key(str(extra.get("stripe_secret_key") or ""), app_settings),
+        publishable_key=str(extra.get("stripe_public_key") or ""),
+        webhook_secret=str(extra.get("stripe_webhook_secret") or ""),
+    )
+
+
+def stripe_client_from_settings(settings_orm: Any, app_settings: Any = None) -> StripeClient:
     """Build a StripeClient from the plugin fields stored in the store ``extra_settings``."""
     from app.core.security import decrypt_field
 
-    extra = getattr(settings_orm, "extra_settings", None) or {}
-    return StripeClient(
-        secret_key=decrypt_field(extra.get("stripe_secret_key", "")) or "",
-        publishable_key=extra.get("stripe_public_key", "") or "",
-        webhook_secret=decrypt_field(extra.get("stripe_webhook_secret", "")) or "",
-    )
+    extra = dict(getattr(settings_orm, "extra_settings", None) or {})
+    extra["stripe_secret_key"] = decrypt_field(extra.get("stripe_secret_key", "")) or ""
+    extra["stripe_webhook_secret"] = decrypt_field(extra.get("stripe_webhook_secret", "")) or ""
+    return build_stripe_client(extra, app_settings)

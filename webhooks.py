@@ -111,9 +111,9 @@ class StripeWebhookHandler:
         elif event_type == INTENT_SUCCEEDED:
             handled = self._settle_intent(session)
         elif event_type == CHARGE_REFUNDED:
-            self._refunded(session)
+            handled = self._refunded(session)
         elif event_type == DISPUTE_CREATED:
-            self._disputed(session)
+            handled = self._disputed(session)
         if handled:
             _mark_event_processed(event_id, time.time())
             return {"status": "success", "event_type": event_type}
@@ -221,13 +221,32 @@ class StripeWebhookHandler:
             return None
         return self._sessions.get_by_payment_intent(payment_intent)
 
-    def _refunded(self, charge: Dict[str, Any]) -> None:
-        tx = self._session_of_charge(charge)
+    def _refunded(self, charge: Dict[str, Any]) -> bool:
+        """A refund made outside the checkout: applied from Stripe's current charge, never the event snapshot."""
+        charge_id = str(charge.get("id") or "")
+        if not charge_id.startswith(("ch_", "py_")) or self._session_of_charge(charge) is None:
+            return True  # not a charge of a ZenShop session
+        current = self._current("charge", charge_id, self._client.retrieve_charge)
+        if current is None:
+            return False
+        tx = self._session_of_charge(current)
         if tx is None or tx.status == "REFUNDED":
-            return
-        self._finalizer.payment_refunded(tx, fully=charge.get("refunded") is True)
+            return True
+        if current.get("refunded") is not True and not (current.get("amount_refunded") or 0) > 0:
+            logger.warning("Stripe charge.refunded for %s, but Stripe reports no refund on it: ignored.", charge_id)
+            return True
+        self._finalizer.payment_refunded(tx, fully=current.get("refunded") is True)
+        return True
 
-    def _disputed(self, dispute: Dict[str, Any]) -> None:
-        tx = self._session_of_charge(dispute)
+    def _disputed(self, dispute: Dict[str, Any]) -> bool:
+        """A chargeback: applied only once Stripe confirms the dispute exists and which payment it concerns."""
+        dispute_id = str(dispute.get("id") or "")
+        if not dispute_id.startswith(("dp_", "du_")) or self._session_of_charge(dispute) is None:
+            return True  # not a dispute on a ZenShop session
+        current = self._current("dispute", dispute_id, self._client.retrieve_dispute)
+        if current is None:
+            return False
+        tx = self._session_of_charge(current)
         if tx is not None:
             self._finalizer.payment_disputed(tx)
+        return True
