@@ -22,6 +22,7 @@ from app.plugins.stripe.client import (
     STRIPE_DECIMALS,
     StripeAPIError,
     StripeClient,
+    build_stripe_client,
     sanitize_stripe_error,
     stripe_exponent,
     stripe_unit_amount,
@@ -259,10 +260,7 @@ class StripeWalletProcessor:
 
 def stripe_wallet_processor(settings: Dict[str, Any], allow_simulation: bool) -> Optional[StripeWalletProcessor]:
     """The processor for the decrypted store ``settings``; None while Stripe is not configured (outside simulation)."""
-    client = StripeClient(
-        secret_key=str(settings.get("stripe_secret_key") or ""),
-        publishable_key=str(settings.get("stripe_public_key") or ""),
-    )
+    client = build_stripe_client(settings)
     if not client.is_configured and not allow_simulation:
         return None
     return StripeWalletProcessor(client, allow_simulation=allow_simulation)

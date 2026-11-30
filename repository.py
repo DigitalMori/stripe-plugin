@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 # one duplicates what its order already stores. PAID / REFUND_PENDING keep it: they still need recovery.
 PII_RETENTION = timedelta(days=30)
 REDACTABLE_STATUSES = ("CREATED", "EXPIRED", "COMPLETED", "REFUNDED")
+# Disputed sessions keep their data for the dispute itself, then are redacted like the others.
+DISPUTE_PII_RETENTION = timedelta(days=180)
+LATE_REDACTABLE_STATUSES = ("DISPUTED",)
 UNSETTLED_PAID_STATUSES = ("PAID", "REFUND_PENDING")
 PII_REDACTION_INTERVAL_SECONDS = 3600
 _last_redaction = 0.0
@@ -50,8 +53,8 @@ class StripeSessionRepository:
             .one()
         )
 
-    def redact_stale_pii(self, cutoff: datetime) -> int:
-        """Anonymize PII on unpaid or settled checkout sessions older than ``cutoff``."""
+    def redact_stale_pii(self, cutoff: datetime, dispute_cutoff: Optional[datetime] = None) -> int:
+        """Anonymize PII on unpaid or settled sessions older than ``cutoff`` (disputed: ``dispute_cutoff``)."""
         updated = (
             self.db.query(StripeCheckoutSessionORM)
             .filter(
@@ -60,7 +63,27 @@ class StripeSessionRepository:
             )
             .update({"shipping_info": {}, "customer_notes": None}, synchronize_session=False)
         )
+        if dispute_cutoff is not None:
+            updated = (updated or 0) + (
+                self.db.query(StripeCheckoutSessionORM)
+                .filter(
+                    StripeCheckoutSessionORM.status.in_(LATE_REDACTABLE_STATUSES),
+                    StripeCheckoutSessionORM.created_at < dispute_cutoff,
+                )
+                .update({"shipping_info": {}, "customer_notes": None}, synchronize_session=False)
+            )
         return int(updated or 0)
+
+    def unsettled_of_user(self, user_id: int) -> List[StripeCheckoutSessionORM]:
+        """Sessions of ``user_id`` whose money was taken but that have neither an order nor a refund."""
+        return (
+            self.db.query(StripeCheckoutSessionORM)
+            .filter(
+                StripeCheckoutSessionORM.user_id == user_id,
+                StripeCheckoutSessionORM.status.in_(UNSETTLED_PAID_STATUSES),
+            )
+            .all()
+        )
 
     def delete_of_user(self, user_id: int) -> int:
         """Remove the sessions of a deleted user that the database did not cascade (SQLite without FKs).
@@ -101,7 +124,7 @@ def redact_stale_pii_periodically(
             return 0
         _last_redaction = now
     try:
-        count = repo.redact_stale_pii(utc_now() - PII_RETENTION)
+        count = repo.redact_stale_pii(utc_now() - PII_RETENTION, utc_now() - DISPUTE_PII_RETENTION)
         repo.commit()
         return count
     except Exception as exc:  # pragma: no cover - defensive

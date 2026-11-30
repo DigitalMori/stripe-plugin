@@ -125,6 +125,19 @@ class StripePlugin(BasePlugin):
     def on_enable(self, session: Session) -> None:
         pass
 
+    def user_deletion_blockers(self, user_id: int, session: Session) -> List[str]:
+        """Refuse to delete a customer whose Stripe payment was taken but has neither an order nor a refund.
+
+        Asked by the core before the account is deleted: with ON DELETE CASCADE the session (the only
+        record of that payment in ZenShop) would disappear with it.
+        """
+        from app.plugins.stripe.repository import StripeSessionRepository
+
+        return [
+            f"Stripe payment {tx.payment_intent_id or tx.session_id} ({tx.status}) has no order and must be refunded first"
+            for tx in StripeSessionRepository(session).unsettled_of_user(user_id)
+        ]
+
     def on_user_delete(self, user_id: int, session: Session) -> None:
         """Drop the deleted customer's checkout sessions (and their PII) where the DB did not cascade."""
         from app.plugins.stripe.repository import StripeSessionRepository
