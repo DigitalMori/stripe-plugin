@@ -18,6 +18,7 @@ import uuid
 from typing import Any, Dict, Optional
 
 from app.core.wallets import FAILED, GOOGLE_PAY, REQUIRES_ACTION, SUCCEEDED, WalletContext, WalletResult
+from app.plugins.stripe.checkout import SingleCurrencyChargeQuoter
 from app.plugins.stripe.client import (
     STRIPE_DECIMALS,
     StripeAPIError,
@@ -99,7 +100,8 @@ class StripeWalletProcessor:
     # ---- browser configuration -----------------------------------------------------
     def _charge(self, request: Any, ctx: WalletContext):
         quote = ctx.quote(request)
-        charge = ctx.charges.charge(quote.total, getattr(request, "currency", None), None, STRIPE_DECIMALS)
+        charges = getattr(ctx, "charges", None) or SingleCurrencyChargeQuoter(getattr(ctx, "store_currency", "EUR"))
+        charge = charges.charge(quote.total, getattr(request, "currency", None), None, STRIPE_DECIMALS)
         if stripe_unit_amount(charge.amount, charge.currency) <= 0:
             raise StripeCheckoutError("The order total must be greater than zero to pay by card.")
         return quote, charge

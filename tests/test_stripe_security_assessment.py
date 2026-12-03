@@ -131,7 +131,6 @@ def test_sec01_wallet_replay_never_auto_refunds_existing_order():
     from app.db.base import Base
     from app.plugins.stripe.wallet import StripeWalletProcessor
     from app.schemas.wallets import WalletPayRequest
-    from app.services.currency.presentment import ChargeQuote
 
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
@@ -150,12 +149,10 @@ def test_sec01_wallet_replay_never_auto_refunds_existing_order():
 
     with sessionmaker(bind=engine)() as db:
         quote = SimpleNamespace(total=30.0, lines=[SimpleNamespace(snapshot=lambda: {"product_id": 1, "quantity": 1})])
-        charges = MagicMock()
-        charges.charge.return_value = ChargeQuote(Decimal("30.00"), "EUR", Decimal("30.00"), "EUR", Decimal("1"))
         orders = MagicMock()
         orders.create_order.return_value = SimpleNamespace(id=42, order_number="ORD-42", total_amount=30.0)
-        ctx = WalletContext(session=db, user=SimpleNamespace(id=7), quote=lambda _r: quote, charges=charges,
-                            orders=orders, store_name="Zen", store_country="IT")
+        ctx = WalletContext(session=db, user=SimpleNamespace(id=7), quote=lambda _r: quote,
+                            orders=orders, store_name="Zen", store_country="IT", store_currency="EUR")
         processor = StripeWalletProcessor(client)
         first = processor.start(GOOGLE_PAY, token, req, ctx)
         second = processor.start(GOOGLE_PAY, token, req, ctx)
@@ -228,9 +225,8 @@ def test_sec06_create_session_handles_idempotent_integrity_error():
     from decimal import Decimal
     from unittest.mock import MagicMock
     from sqlalchemy.exc import IntegrityError
-    from app.plugins.stripe.checkout import StripeCheckoutService
+    from app.plugins.stripe.checkout import ChargeQuote, StripeCheckoutService
     from app.services.checkout import CheckoutQuote, QuotedLine
-    from app.services.currency.presentment import ChargeQuote
 
     client = MagicMock(is_configured=True, environment="test")
     client.create_checkout_session.return_value = {"id": "cs_dup_1", "url": "https://checkout.stripe.com/c/cs_dup_1"}

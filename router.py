@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.core.permissions import get_storefront_user
 from app.core.rate_limit import checkout_limiter
 from app.db.session import get_db
-from app.plugins.stripe.checkout import StripeCheckoutService
+from app.plugins.stripe.checkout import SingleCurrencyChargeQuoter, StripeCheckoutService
 from app.plugins.stripe.client import StripeClient, StripeSignatureError, stripe_client_from_settings
 from app.plugins.stripe.finalizer import IOrderPlacement, StripeOrderFinalizer
 from app.plugins.stripe.repository import StripeSessionRepository
@@ -22,7 +22,6 @@ from app.repositories.user import UserRepository
 from app.routes.order import get_order_controller
 from app.schemas.user import UserInternal
 from app.services.auth.email_verification import ensure_email_verified
-from app.services.currency import PresentmentCurrencyPolicy, get_presentment_policy
 from app.services.purchasing import IPurchasingPolicy, get_purchasing_policy
 from app.services.store_settings import IStoreSettingsProvider, get_store_settings_provider
 from app.services.user_mapper import UserMapperService
@@ -76,15 +75,15 @@ def get_stripe_checkout_service(
     store: IStoreSettingsProvider = Depends(get_store_settings_provider),
     db: Session = Depends(get_db),
     finalizer: StripeOrderFinalizer = Depends(get_stripe_order_finalizer),
-    presentment: PresentmentCurrencyPolicy = Depends(get_presentment_policy),
 ) -> StripeCheckoutService:
+    store_settings = store.get_or_create_settings()
     return StripeCheckoutService(
         client=client,
         sessions=StripeSessionRepository(db),
         quoter=checkout_quote_service_for(db, store),
-        charges=presentment,
+        charges=SingleCurrencyChargeQuoter(getattr(store_settings, "currency", None) or "EUR"),
         finalizer=finalizer,
-        store_name=getattr(store.get_or_create_settings(), "store_name", "") or "ZenShop",
+        store_name=getattr(store_settings, "store_name", "") or "ZenShop",
         allow_simulation=_simulation_allowed(settings),
     )
 

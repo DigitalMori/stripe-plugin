@@ -10,6 +10,8 @@ Security invariants (mirroring PayPal):
 - provider error details are logged, never returned to the client.
 """
 
+from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import inspect
 import json
@@ -21,6 +23,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.exc import IntegrityError
 
+from app.core.currencies import DEFAULT_CURRENCY, normalize_code, quantize
 from app.core.delivery_methods import DeliveryMethod
 from app.core.exceptions import AuthenticationFailedError, BusinessRuleViolationError, DomainValidationError
 from app.plugins.stripe.client import (
@@ -43,9 +46,49 @@ from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripe
 from app.schemas.user import UserInternal
 from app.services.checkout import CheckoutQuote
 from app.services.checkout.payment_session import SHIPPING_FIELDS
-from app.services.currency.presentment import ChargeQuote
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ChargeQuote:
+    amount: Decimal
+    currency: str
+    base_amount: Decimal
+    base_currency: str
+    exchange_rate: Decimal = Decimal("1")
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "amount": float(self.amount),
+            "currency": self.currency,
+            "base_amount": float(self.base_amount),
+            "base_currency": self.base_currency,
+            "exchange_rate": float(self.exchange_rate),
+        }
+
+
+class SingleCurrencyChargeQuoter:
+    """Charges in the store's single base currency (no multi-currency conversion)."""
+
+    def __init__(self, store_currency: str = DEFAULT_CURRENCY):
+        self._currency = normalize_code(store_currency) or DEFAULT_CURRENCY
+
+    def charge(
+        self,
+        base_amount: Any,
+        requested: Optional[str] = None,
+        accepted: Any = None,
+        decimals: Any = None,
+    ) -> ChargeQuote:
+        rounded = quantize(base_amount, self._currency)
+        return ChargeQuote(
+            amount=rounded,
+            currency=self._currency,
+            base_amount=rounded,
+            base_currency=self._currency,
+            exchange_rate=Decimal("1"),
+        )
 
 SIMULATED_SESSION_PREFIX = "sim_cs_"
 PAYMENT_METHOD_LABELS = {"card": "Stripe", "google_pay": "Google Pay (Stripe)"}
