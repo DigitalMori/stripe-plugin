@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.plugins.stripe.checkout import StripeCheckoutService
+from app.plugins.stripe.checkout import SingleCurrencyChargeQuoter, StripeCheckoutService
 from app.plugins.stripe.client import (
     StripeClient,
     StripeSignatureError,
@@ -26,30 +26,10 @@ from app.plugins.stripe.reconciliation import verify_paid_session
 from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripeSessionRequest
 from app.plugins.stripe.webhooks import StripeWebhookHandler
 from app.services.checkout import CheckoutQuote, QuotedLine
-from app.services.currency import PresentmentCurrencyPolicy
-from app.services.currency.rates import parse_ecb_xml
-
-ECB_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<gesmes:Envelope xmlns:gesmes="http://www.gesmes.org/xml/2002-08-01" xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
-  <gesmes:subject>Reference rates</gesmes:subject>
-  <Cube><Cube time="2026-11-24">
-    <Cube currency="USD" rate="1.0850"/><Cube currency="JPY" rate="162.50"/>
-    <Cube currency="GBP" rate="0.8400"/><Cube currency="HUF" rate="395.12"/>
-    <Cube currency="ISK" rate="150.10"/><Cube currency="CHF" rate="0.9400"/>
-  </Cube></Cube>
-</gesmes:Envelope>"""
 
 
-class FixedRates:
-    def __init__(self, table=None):
-        self.table = table if table is not None else parse_ecb_xml(ECB_XML)
-
-    def current(self):
-        return self.table
-
-
-def _policy(base="EUR", enabled=("USD", "JPY", "GBP", "HUF", "ISK", "CHF", "EUR"), rates=None):
-    return PresentmentCurrencyPolicy(base, enabled, rates or FixedRates())
+def _policy(base="EUR"):
+    return SingleCurrencyChargeQuoter(base)
 
 
 def _quote(total=30.0):
@@ -135,15 +115,15 @@ def _session_request(**kw):
     return CreateStripeSessionRequest(**base)
 
 
-def test_stripe_session_charges_customer_currency():
-    svc, client, sessions, _ = _stripe()
+def test_stripe_session_charges_store_currency():
+    svc, client, sessions, _ = _stripe(policy=_policy("USD"))
     result = svc.create_session(_session_request(), SimpleNamespace(id=7, email="c@x.io"), "https://s/ok", "https://s/ko")
     params = client.create_checkout_session.call_args[0][0]
     price = params["line_items"][0]["price_data"]
-    assert (price["currency"], price["unit_amount"]) == ("usd", 3255)
+    assert (price["currency"], price["unit_amount"]) == ("usd", 3000)
     assert params["client_reference_id"] == "7" and params["mode"] == "payment"
     tx = sessions.add.call_args[0][0]
-    assert (tx.currency, tx.amount, tx.base_amount, tx.payment_method) == ("USD", 32.55, 30.0, "Google Pay (Stripe)")
+    assert (tx.currency, tx.amount, tx.base_amount, tx.payment_method) == ("USD", 30.0, 30.0, "Google Pay (Stripe)")
     assert result["url"].startswith("https://checkout.stripe.com") and result["currency"] == "USD"
 
 
@@ -161,10 +141,10 @@ def test_stripe_session_quotes_and_keeps_the_vat_countries():
 
 
 def test_stripe_zero_decimal_currency_session():
-    svc, client, *_ = _stripe()
+    svc, client, *_ = _stripe(policy=_policy("JPY"))
     svc.create_session(_session_request(currency="JPY", wallet="card"), SimpleNamespace(id=7, email=None), "s", "c")
     price = client.create_checkout_session.call_args[0][0]["line_items"][0]["price_data"]
-    assert (price["currency"], price["unit_amount"]) == ("jpy", 4875)  # 30 EUR * 162.50
+    assert (price["currency"], price["unit_amount"]) == ("jpy", 30)
 
 
 def test_stripe_confirm_places_order_once_with_charge():

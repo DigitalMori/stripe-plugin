@@ -14,12 +14,12 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.wallets import FAILED, GOOGLE_PAY, REQUIRES_ACTION, SUCCEEDED, WalletContext
 from app.db.base import Base
+from app.plugins.stripe.checkout import ChargeQuote
 from app.plugins.stripe.client import StripeClient
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.wallet import StripeWalletProcessor, stripe_wallet_processor, token_id
 from app.schemas.wallets import WalletPayRequest
-from app.services.currency.presentment import ChargeQuote
 
 TOKEN = json.dumps({"id": "tok_visa_123", "object": "token", "card": {"last4": "4242"}})
 
@@ -52,13 +52,11 @@ class _Stripe:
 
 def _ctx(session, orders=None):
     quote = SimpleNamespace(total=30.0, lines=[SimpleNamespace(snapshot=lambda: {"product_id": 1, "quantity": 1})])
-    charges = MagicMock()
-    charges.charge.return_value = ChargeQuote(Decimal("30.00"), "EUR", Decimal("30.00"), "EUR", Decimal("1"))
     if orders is None:
         orders = MagicMock()
         orders.create_order.return_value = SimpleNamespace(id=9, order_number="ORD-9", total_amount=30.0)
-    return WalletContext(session=session, user=SimpleNamespace(id=7), quote=lambda _r: quote, charges=charges,
-                         orders=orders, store_name="Zen", store_country="IT")
+    return WalletContext(session=session, user=SimpleNamespace(id=7), quote=lambda _r: quote,
+                         orders=orders, store_name="Zen", store_country="IT", store_currency="EUR")
 
 
 def _request():
