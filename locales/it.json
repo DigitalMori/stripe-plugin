@@ -19,5 +19,7 @@
   "Simulation": "Simulazione",
   "confirmed successfully!": "confermato con successo!",
   "The card payment could not be completed.": "Il pagamento con carta non è stato completato.",
-  "Unable to load the secure payment check.": "Impossibile caricare la verifica di sicurezza del pagamento."
+  "Unable to load the secure payment check.": "Impossibile caricare la verifica di sicurezza del pagamento.",
+  "Allowed payment methods": "Metodi di pagamento consentiti",
+  "Optional. Comma-separated Stripe method ids to offer (e.g. card,ideal,bancontact,sepa_debit,klarna). Leave empty to offer every method enabled in your Stripe Dashboard (Settings > Payment methods) for the order's amount and country.": "Facoltativo. ID dei metodi Stripe da offrire, separati da virgola (es. card,ideal,bancontact,sepa_debit,klarna). Lascia vuoto per offrire tutti i metodi abilitati nella Dashboard Stripe (Impostazioni > Metodi di pagamento) per importo e paese dell'ordine."
 }

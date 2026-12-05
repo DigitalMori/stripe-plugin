@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Optional
 
 from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeAPIError, StripeClient, sanitize_stripe_error
 from app.plugins.stripe.errors import StripeCheckoutError
+from app.plugins.stripe.methods import method_label, paid_method_type
 from app.plugins.stripe.finalizer import TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
 from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
@@ -139,6 +140,7 @@ class StripeWebhookHandler:
             logger.critical("Stripe session %s was notified as paid but does not reconcile with the snapshot: no order created. Manual review required.", tx.session_id)
             return True
         tx = self._finalizer.record_payment(tx, payment_intent)
+        self._finalizer.note_payment_method(tx, method_label(paid_method_type(current)))
         user = self._user_loader(tx.user_id) if tx.user_id else None
         if user is None:
             logger.error("Stripe session %s paid but its owner cannot be resolved; order left for manual review.", tx.session_id)

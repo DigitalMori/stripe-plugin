@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.permissions import get_storefront_user
 from app.core.rate_limit import checkout_limiter
 from app.db.session import get_db
+from app.plugins.stripe.methods import SETTING_KEY, parse_methods
 from app.plugins.stripe.checkout import SingleCurrencyChargeQuoter, StripeCheckoutService
 from app.plugins.stripe.client import StripeClient, StripeSignatureError, stripe_client_from_settings
 from app.plugins.stripe.finalizer import IOrderPlacement, StripeOrderFinalizer
@@ -85,6 +86,7 @@ def get_stripe_checkout_service(
         finalizer=finalizer,
         store_name=getattr(store_settings, "store_name", "") or "ZenShop",
         allow_simulation=_simulation_allowed(settings),
+        methods=parse_methods((getattr(store_settings, "extra_settings", None) or {}).get(SETTING_KEY)),
     )
 
 

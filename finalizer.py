@@ -91,6 +91,15 @@ class StripeOrderFinalizer:
         self._sessions.commit()
         return tx
 
+    def note_payment_method(self, tx: StripeCheckoutSessionORM, label: str) -> None:
+        """Show the method the customer paid with (``Stripe · iDEAL``) on the order; only a plain ``Stripe`` label
+        (a wallet keeps its own) of a session without an order is replaced."""
+        if tx.order_id or tx.payment_method != "Stripe" or label == tx.payment_method or not label.startswith("Stripe"):
+            return
+        tx = self._sessions.lock(tx)
+        tx.payment_method = label[:50]
+        self._sessions.commit()
+
     def finalize_paid_session(self, tx: StripeCheckoutSessionORM, user: UserInternal) -> Any:
         """Return the order of a paid session, creating it at most once."""
         tx = self._sessions.lock(tx)
