@@ -88,7 +88,7 @@ class StripePlugin(BasePlugin):
                 "label": N_("Stripe Webhook Signing Secret"),
                 "type": "password",
                 "default": "",
-                "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created."),
+                "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.async_payment_failed, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created."),
             },
             {
                 "key": "stripe_payment_methods",

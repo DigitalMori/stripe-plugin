@@ -169,9 +169,13 @@ def test_stripe_confirm_rejects_other_users_and_unpaid_sessions():
     svc, client, *_ = _stripe(tx=_stripe_tx())
     with pytest.raises(StripeSessionForbiddenError):
         svc.confirm_session(ConfirmStripeSessionRequest(session_id="cs_1"), SimpleNamespace(id=8))
-    client.retrieve_checkout_session.return_value = _paid_session(payment_status="unpaid")
+    # Checkout not finished: nothing to wait for, so it is refused.
+    client.retrieve_checkout_session.return_value = _paid_session(status="open", payment_status="unpaid")
     with pytest.raises(StripeCheckoutError):
         svc.confirm_session(ConfirmStripeSessionRequest(session_id="cs_1"), SimpleNamespace(id=7))
+    # Finished with a delayed method (SEPA debit...): awaiting the bank, no order yet.
+    client.retrieve_checkout_session.return_value = _paid_session(payment_status="unpaid")
+    assert svc.confirm_session(ConfirmStripeSessionRequest(session_id="cs_1"), SimpleNamespace(id=7))["pending"] is True
 
 
 def test_stripe_unconfigured_requires_simulation():

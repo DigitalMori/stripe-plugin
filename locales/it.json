@@ -21,5 +21,7 @@
   "The card payment could not be completed.": "Il pagamento con carta non è stato completato.",
   "Unable to load the secure payment check.": "Impossibile caricare la verifica di sicurezza del pagamento.",
   "Allowed payment methods": "Metodi di pagamento consentiti",
-  "Optional. Comma-separated Stripe method ids to offer (e.g. card,ideal,bancontact,sepa_debit,klarna). Leave empty to offer every method enabled in your Stripe Dashboard (Settings > Payment methods) for the order's amount and country.": "Facoltativo. ID dei metodi Stripe da offrire, separati da virgola (es. card,ideal,bancontact,sepa_debit,klarna). Lascia vuoto per offrire tutti i metodi abilitati nella Dashboard Stripe (Impostazioni > Metodi di pagamento) per importo e paese dell'ordine."
+  "Optional. Comma-separated Stripe method ids to offer (e.g. card,ideal,bancontact,sepa_debit,klarna). Leave empty to offer every method enabled in your Stripe Dashboard (Settings > Payment methods) for the order's amount and country.": "Facoltativo. ID dei metodi Stripe da offrire, separati da virgola (es. card,ideal,bancontact,sepa_debit,klarna). Lascia vuoto per offrire tutti i metodi abilitati nella Dashboard Stripe (Impostazioni > Metodi di pagamento) per importo e paese dell'ordine.",
+  "Payment received and awaiting bank confirmation. Your order will appear in your account as soon as the payment clears.": "Pagamento ricevuto, in attesa della conferma della banca. L'ordine comparirà nel tuo account non appena il pagamento sarà accreditato.",
+  "The payment failed. Please place the order again with another payment method.": "Il pagamento non è andato a buon fine. Effettua di nuovo l'ordine con un altro metodo di pagamento."
 }
