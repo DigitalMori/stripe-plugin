@@ -34,6 +34,8 @@ STATUS_DISPUTED = "DISPUTED"    # chargeback opened before any order existed: it
 TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_FAILED, STATUS_DISPUTED})
 # Order statuses whose goods have not left the store yet: a refund/dispute can still stop fulfilment.
 UNFULFILLED_ORDER_STATUSES = frozenset({"pending", "processing"})
+# Orders a return already refunded or cancelled: a refund event of the provider has nothing left to change.
+REFUND_RECORDED_ORDER_STATUSES = frozenset({"refunded", "partially_refunded", "cancelled"})
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"
 AMOUNT_TOLERANCE = Decimal("0.01")
 # CreateOrderPayload.customer_notes limit: the payment prefix plus the customer's notes must fit in it.
@@ -176,6 +178,9 @@ class StripeOrderFinalizer:
             return
         label = getattr(order, "order_number", order.id)
         current = str(getattr(order, "status", "") or "").lower()
+        if new_status == "cancelled" and current in REFUND_RECORDED_ORDER_STATUSES:
+            logger.info("Stripe PaymentIntent %s was %s: order %s is already '%s' (refund made through ZenShop).", tx.payment_intent_id, reason, label, current)
+            return
         if current not in UNFULFILLED_ORDER_STATUSES:
             logger.critical(
                 "Stripe PaymentIntent %s was %s but order %s is already '%s'. Manual review required.",
