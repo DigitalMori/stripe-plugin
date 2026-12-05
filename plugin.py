@@ -129,6 +129,16 @@ class StripePlugin(BasePlugin):
         """Stripe orders require a verified server-side capture flow before placement."""
         return [PaymentMethodRule(aliases=("stripe",), match_substring=True, requires_verified_capture=True)]
 
+    def get_refund_gateway(self, session: Session) -> Optional[Any]:
+        """Refunds of the orders Stripe took (core contract ``RefundGatewayProvider``); None until configured."""
+        from app.plugins.stripe.client import stripe_client_from_settings
+        from app.plugins.stripe.refunds import StripeRefundGateway
+        from app.plugins.stripe.repository import StripeSessionRepository
+        from app.repositories.settings import SettingsRepository
+
+        client = stripe_client_from_settings(SettingsRepository(session).get_settings())
+        return StripeRefundGateway(client, StripeSessionRepository(session)) if client.is_configured else None
+
     def on_enable(self, session: Session) -> None:
         pass
 

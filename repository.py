@@ -43,6 +43,15 @@ class StripeSessionRepository:
             .first()
         ) or self.get_by_session_id(payment_intent_id)
 
+    def get_by_order_id(self, order_id: int) -> Optional[StripeCheckoutSessionORM]:
+        """The session that paid ``order_id`` (None for an order paid another way)."""
+        return (
+            self.db.query(StripeCheckoutSessionORM)
+            .filter(StripeCheckoutSessionORM.order_id == order_id)
+            .order_by(StripeCheckoutSessionORM.id.desc())
+            .first()
+        )
+
     def lock(self, tx: StripeCheckoutSessionORM) -> StripeCheckoutSessionORM:
         """Re-read the session under a row lock (SELECT ... FOR UPDATE) until the next commit."""
         return (
