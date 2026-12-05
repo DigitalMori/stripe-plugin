@@ -50,9 +50,25 @@ def _verify_charge_not_reversed(charge: Any, reference: str) -> None:
         raise StripeCheckoutError("The payment is disputed and cannot be completed.")
 
 
+def is_payment_authorized(session: Dict[str, Any]) -> bool:
+    """The customer finished Checkout and the card is only authorized (manual capture): the money is held, not taken.
+
+    Read from the PaymentIntent, not from ``payment_status``, which Stripe may report as unpaid for a held payment.
+    """
+    payment_intent = session.get("payment_intent")
+    return (
+        session.get("status") == "complete"
+        and isinstance(payment_intent, dict)
+        and payment_intent.get("status") == "requires_capture"
+    )
+
+
 def is_payment_pending(session: Dict[str, Any]) -> bool:
     """The customer finished Checkout but a delayed method (e.g. SEPA debit) has not settled yet: the webhook will."""
-    return session.get("status") == "complete" and session.get("payment_status") == "unpaid"
+    return (
+        session.get("status") == "complete" and session.get("payment_status") == "unpaid"
+        and not is_payment_authorized(session)
+    )
 
 
 def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Optional[bool] = None) -> str:
@@ -62,7 +78,8 @@ def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Opt
         logger.error("Stripe session id mismatch for %s: got %s", reference, session.get("id"))
         raise StripeCheckoutError("Invalid response from the payment provider.")
     _verify_livemode_and_owner(session, tx, expected_livemode, "session")
-    if session.get("status") != "complete" or session.get("payment_status") != "paid":
+    authorized = is_payment_authorized(session)
+    if session.get("status") != "complete" or (session.get("payment_status") != "paid" and not authorized):
         logger.warning("Stripe session %s not paid (status %s, payment_status %s)", reference, session.get("status"), session.get("payment_status"))
         raise StripeCheckoutError("The card payment has not been completed.")
     if session.get("refunded") is True or (session.get("amount_refunded") or 0) > 0:
@@ -82,7 +99,7 @@ def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Opt
     if isinstance(payment_intent, dict):
         if payment_intent.get("refunded") is True or (payment_intent.get("amount_refunded") or 0) > 0:
             raise StripeCheckoutError("The payment has already been refunded.")
-        if "status" in payment_intent and payment_intent.get("status") != "succeeded":
+        if "status" in payment_intent and payment_intent.get("status") not in ("succeeded", "requires_capture"):
             logger.warning("Stripe session %s paid but its PaymentIntent is %s", reference, payment_intent.get("status"))
             raise StripeCheckoutError("The card payment has not been completed.")
         _verify_charge_not_reversed(payment_intent.get("latest_charge"), reference)

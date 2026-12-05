@@ -19,3 +19,11 @@ Until then the customer is told the payment awaits bank confirmation and no orde
 
 ## Refunds
 Recording a return as refunded in ZenShop refunds the customer on the original Stripe payment (converted to the currency charged; one idempotency key per return, so a retry never refunds twice). "Already refunded by hand" only records it.
+
+## Capture on shipment (optional)
+Turn on **Capture the payment when the order ships** and the card is only authorized at checkout: the order is created with the money held, **shipping the order captures it**, and cancelling it releases the authorization (the customer is never charged). Capturing happens in the core when the order moves to *shipped* or *completed*; if Stripe refuses it (typically the authorization lapsed, about 7 days for cards) the order is **not** shipped and staff see why: cancel it and ask the customer to pay again.
+
+- Only payment methods that support manual capture are offered at checkout.
+- The plugin cannot be disabled or uninstalled while authorized payments wait for their shipment.
+- Payments taken before the setting was turned on are unaffected, and so are wallet (Google Pay) payments.
+

@@ -206,6 +206,13 @@ class StripeClient:
         from urllib.parse import quote
         return self._request("GET", f"/disputes/{quote(dispute_id, safe='')}")
 
+    def capture_payment_intent(self, payment_intent_id: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        """Take the whole authorized amount of a PaymentIntent held with manual capture."""
+        from urllib.parse import quote
+        return self._request(
+            "POST", f"/payment_intents/{quote(payment_intent_id, safe='')}/capture", {}, idempotency_key=idempotency_key,
+        )
+
     def cancel_payment_intent(self, payment_intent_id: str, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
         from urllib.parse import quote
         return self._request(
