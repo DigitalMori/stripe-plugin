@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 # Checkout Sessions expire within 24 hours: past this, an unpaid snapshot only holds PII, and a settled
 # one duplicates what its order already stores. PAID / REFUND_PENDING keep it: they still need recovery.
 PII_RETENTION = timedelta(days=30)
-REDACTABLE_STATUSES = ("CREATED", "EXPIRED", "COMPLETED", "REFUNDED")
+REDACTABLE_STATUSES = ("CREATED", "EXPIRED", "COMPLETED", "REFUNDED", "VOIDED")
 # Disputed sessions keep their data for the dispute itself, then are redacted like the others.
 DISPUTE_PII_RETENTION = timedelta(days=180)
 LATE_REDACTABLE_STATUSES = ("DISPUTED",)
@@ -86,6 +86,10 @@ class StripeSessionRepository:
     def unsettled(self) -> List[StripeCheckoutSessionORM]:
         """Every session whose money was taken but that has neither an order nor a refund."""
         return self.db.query(StripeCheckoutSessionORM).filter(StripeCheckoutSessionORM.status.in_(UNSETTLED_PAID_STATUSES)).all()
+
+    def awaiting_capture(self) -> List[StripeCheckoutSessionORM]:
+        """Sessions whose card is only authorized: their order must still ship (capture) or be cancelled (release)."""
+        return self.db.query(StripeCheckoutSessionORM).filter(StripeCheckoutSessionORM.status == "AUTHORIZED").all()
 
     def in_progress(self, max_age_seconds: int = 3660) -> List[StripeCheckoutSessionORM]:
         """Sessions started recently and not finished: the customer may be paying right now."""

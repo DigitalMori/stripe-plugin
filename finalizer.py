@@ -26,12 +26,14 @@ logger = logging.getLogger(__name__)
 
 STATUS_PAID = "PAID"            # money taken by Stripe, ZenShop order not yet created
 STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is set)
+STATUS_AUTHORIZED = "AUTHORIZED"  # money held on the card (manual capture), order created: captured when it ships
+STATUS_VOIDED = "VOIDED"          # the authorization was released (order cancelled): the customer was never charged
 STATUS_EXPIRED = "EXPIRED"
 STATUS_REFUND_PENDING = "REFUND_PENDING"
 STATUS_REFUNDED = "REFUNDED"
 STATUS_FAILED = "FAILED"        # a delayed method (e.g. SEPA debit) was refused after the customer left Checkout
 STATUS_DISPUTED = "DISPUTED"    # chargeback opened before any order existed: it must never get one
-TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_FAILED, STATUS_DISPUTED})
+TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_FAILED, STATUS_DISPUTED, STATUS_VOIDED})
 # Order statuses whose goods have not left the store yet: a refund/dispute can still stop fulfilment.
 UNFULFILLED_ORDER_STATUSES = frozenset({"pending", "processing"})
 # Orders a return already refunded or cancelled: a refund event of the provider has nothing left to change.
@@ -72,8 +74,10 @@ class StripeOrderFinalizer:
         self._environment = environment
         self._refund_payment = refund_payment
 
-    def record_payment(self, tx: StripeCheckoutSessionORM, payment_intent_id: str) -> StripeCheckoutSessionORM:
-        """Durably note that Stripe took the money, before any order is created."""
+    def record_payment(
+        self, tx: StripeCheckoutSessionORM, payment_intent_id: str, authorized: bool = False,
+    ) -> StripeCheckoutSessionORM:
+        """Durably note that Stripe took (or, ``authorized``, holds) the money, before any order is created."""
         if self._environment == "live" and (
             payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX) or str(tx.session_id or "").startswith("sim_")
         ):
@@ -88,8 +92,8 @@ class StripeOrderFinalizer:
                 tx.session_id, tx.payment_intent_id, payment_intent_id,
             )
             raise StripeCheckoutError("Invalid response from the payment provider.")
-        if tx.status != STATUS_COMPLETED:
-            tx.status = STATUS_PAID
+        if tx.status != STATUS_COMPLETED and not (tx.status == STATUS_AUTHORIZED and tx.order_id):
+            tx.status = STATUS_AUTHORIZED if authorized else STATUS_PAID
             tx.payment_intent_id = payment_intent_id
         self._sessions.commit()
         return tx
@@ -199,7 +203,8 @@ class StripeOrderFinalizer:
         logger.critical("Stripe PaymentIntent %s was %s: order %s set to '%s'.", tx.payment_intent_id, reason, label, new_status)
 
     def _complete(self, tx: StripeCheckoutSessionORM, order_id: int) -> None:
-        tx.status = STATUS_COMPLETED
+        if tx.status != STATUS_AUTHORIZED:  # a held payment stays so until the order ships and it is captured
+            tx.status = STATUS_COMPLETED
         tx.order_id = order_id
         self._sessions.commit()
 

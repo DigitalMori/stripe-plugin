@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 PREFIX = "Stripe"
 SETTING_KEY = "stripe_payment_methods"
+CAPTURE_ON_SHIPMENT_KEY = "stripe_capture_on_shipment"
 _METHOD_ID = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 MAX_METHODS = 20
 
@@ -24,6 +25,12 @@ def parse_methods(raw: Any) -> List[str]:
         if _METHOD_ID.match(token) and token not in found:
             found.append(token)
     return found[:MAX_METHODS]
+
+
+def capture_on_shipment_enabled(extra_settings: Any) -> bool:
+    """True when the store only authorizes cards at checkout and captures them when the order ships."""
+    value = (extra_settings or {}).get(CAPTURE_ON_SHIPMENT_KEY)
+    return value is True or str(value).strip().lower() in ("1", "true", "on", "yes")
 
 
 def method_label(method: Optional[str]) -> str:

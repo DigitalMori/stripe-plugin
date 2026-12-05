@@ -16,7 +16,7 @@ from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeAPIError,
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.methods import method_label, paid_method_type
 from app.plugins.stripe.finalizer import STATUS_FAILED, TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
-from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
+from app.plugins.stripe.reconciliation import is_payment_authorized, verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
 from app.schemas.user import UserInternal
 
@@ -109,7 +109,7 @@ class StripeWebhookHandler:
         session = ((event.get("data") or {}).get("object")) or {}
         handled = True
         if event_type in PAID_EVENTS:
-            handled = self._settle(session)
+            handled = self._settle(session, event_type)
         elif event_type == EXPIRED_EVENT:
             self._expire(session)
         elif event_type == FAILED_EVENT:
@@ -125,18 +125,21 @@ class StripeWebhookHandler:
             return {"status": "success", "event_type": event_type}
         return {"status": "retry", "event_type": event_type}
 
-    def _settle(self, session: Dict[str, Any]) -> bool:
+    def _settle(self, session: Dict[str, Any], event_type: str = "") -> bool:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
         if tx is None:
             logger.warning("Stripe webhook for unknown checkout session %s", session.get("id"))
             return True
         if tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             return True  # already settled or terminal (refunded/expired)
-        if session.get("payment_status") != "paid":
+        paid = session.get("payment_status") == "paid"
+        if not paid and event_type != PAID_EVENTS[0]:
             return True  # async methods (e.g. SEPA) settle on async_payment_succeeded
         current = self._current("checkout session", tx.session_id, self._client.retrieve_checkout_session)
         if current is None:
             return False  # Stripe unreachable: never settle on the event snapshot, let Stripe retry
+        if not paid and not is_payment_authorized(current):
+            return True  # a delayed method: async_payment_succeeded settles it
         try:
             payment_intent = verify_paid_session(current, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
@@ -144,7 +147,7 @@ class StripeWebhookHandler:
             # owner, refund, dispute or not paid at all): money may be held with no order and no refund.
             logger.critical("Stripe session %s was notified as paid but does not reconcile with the snapshot: no order created. Manual review required.", tx.session_id)
             return True
-        tx = self._finalizer.record_payment(tx, payment_intent)
+        tx = self._finalizer.record_payment(tx, payment_intent, **({"authorized": True} if is_payment_authorized(current) else {}))
         self._finalizer.note_payment_method(tx, method_label(paid_method_type(current)))
         user = self._user_loader(tx.user_id) if tx.user_id else None
         if user is None:

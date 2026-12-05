@@ -27,5 +27,9 @@
   "Your payment could not be completed": "Il pagamento non è andato a buon fine",
   "Your bank did not complete the payment of {amount}, so your order was not placed. Nothing has been charged.": "La tua banca non ha completato il pagamento di {amount}, quindi l'ordine non è stato effettuato. Non è stato addebitato nulla.",
   "Place your order again": "Effettua di nuovo l'ordine",
-  "Hi {name},": "Ciao {name},"
+  "Hi {name},": "Ciao {name},",
+  "Capture the payment when the order ships": "Incassa il pagamento alla spedizione dell'ordine",
+  "Off: the card is charged at checkout. On: the card is only authorized and the order's shipment takes the money (cancelling the order releases it). A card authorization lasts about 7 days: capture fails after that and the customer has to pay again. Only methods that support it are offered at checkout.": "Disattivo: la carta viene addebitata al checkout. Attivo: la carta viene solo autorizzata e la spedizione dell'ordine incassa il denaro (annullando l'ordine l'autorizzazione viene rilasciata). L'autorizzazione di una carta dura circa 7 giorni: dopo l'incasso fallisce e il cliente deve pagare di nuovo. Al checkout vengono offerti solo i metodi che lo supportano.",
+  "Invalid checkout redirect URL.": "URL di reindirizzamento del checkout non valido.",
+  "Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.async_payment_failed, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created.": "Segreto di firma (whsec_...) dell'endpoint /api/v1/plugins/stripe/webhook, in ascolto di checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.async_payment_failed, checkout.session.expired, payment_intent.succeeded, charge.refunded e charge.dispute.created."
 }
