@@ -122,11 +122,13 @@ def _handler(tx):
     sessions.lock.side_effect = lambda t: t
     handler = StripeWebhookHandler.__new__(StripeWebhookHandler)
     handler._sessions = sessions
+    handler._user_loader = lambda _id: None
+    handler._notify_failure = None
     return handler
 
 
 def test_async_failure_closes_an_open_session_and_drops_its_personal_data():
-    tx = SimpleNamespace(session_id="cs_1", status="CREATED", order_id=None, shipping_info={"a": 1}, customer_notes="n")
+    tx = SimpleNamespace(session_id="cs_1", status="CREATED", order_id=None, shipping_info={"a": 1}, customer_notes="n", user_id=7)
     _handler(tx)._fail({"id": "cs_1"})
     assert tx.status == "FAILED" and tx.shipping_info == {} and tx.customer_notes is None
 
@@ -135,3 +137,53 @@ def test_async_failure_never_touches_a_session_that_has_an_order():
     tx = SimpleNamespace(session_id="cs_1", status="COMPLETED", order_id=3, shipping_info={"a": 1}, customer_notes="n")
     _handler(tx)._fail({"id": "cs_1"})
     assert tx.status == "COMPLETED" and tx.shipping_info == {"a": 1}
+
+
+# ---- payment failed email ----------------------------------------------------------
+
+from app.plugins.stripe.failure_mail import PaymentFailedMailer
+
+
+def _message(**kw):
+    return SimpleNamespace(**kw)
+
+
+def test_failure_email_escapes_the_name_and_links_to_the_checkout():
+    sent = []
+    mailer = PaymentFailedMailer(sent.append, _message, "https://shop.example/", "Shop")
+    mailer.send("a@b.it", "<b>Mario</b>", 12.5, "EUR")
+    mail = sent[0]
+    assert mail.to == "a@b.it" and "&lt;b&gt;Mario" in mail.body_html and "<b>Mario" not in mail.body_html
+    assert "12.50 EUR" in mail.body_text and "https://shop.example/checkout" in mail.body_html
+
+
+def _failing_handler(notify, user):
+    tx = SimpleNamespace(session_id="cs_1", status="CREATED", order_id=None, shipping_info={"a": 1}, customer_notes="n",
+                         user_id=7, amount=10.0, currency="EUR")
+    handler = _handler(tx)
+    handler._user_loader = lambda _id: user
+    handler._notify_failure = notify
+    return handler, tx
+
+
+def test_the_customer_is_emailed_once_when_the_payment_fails():
+    notify = MagicMock()
+    user = SimpleNamespace(id=7, email="a@b.it")
+    handler, tx = _failing_handler(notify, user)
+    handler._fail({"id": "cs_1"})
+    handler._fail({"id": "cs_1"})  # a replayed event: the session is already FAILED
+    notify.assert_called_once_with(user, tx)
+
+
+def test_a_failing_mail_server_does_not_break_the_webhook():
+    handler, tx = _failing_handler(MagicMock(side_effect=RuntimeError("smtp down")), SimpleNamespace(id=7))
+    handler._fail({"id": "cs_1"})
+    assert tx.status == "FAILED"
+
+
+def test_no_email_for_a_session_that_has_an_order():
+    notify = MagicMock()
+    handler, tx = _failing_handler(notify, SimpleNamespace(id=7))
+    tx.order_id, tx.status = 3, "COMPLETED"
+    handler._fail({"id": "cs_1"})
+    notify.assert_not_called()

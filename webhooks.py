@@ -83,11 +83,13 @@ class StripeWebhookHandler:
         sessions: StripeSessionRepository,
         finalizer: StripeOrderFinalizer,
         user_loader: Callable[[int], Optional[UserInternal]],
+        notify_failure: Optional[Callable[[UserInternal, Any], None]] = None,
     ):
         self._client = client
         self._sessions = sessions
         self._finalizer = finalizer
         self._user_loader = user_loader
+        self._notify_failure = notify_failure
 
     def handle(self, payload: bytes, signature_header: str) -> Dict[str, Any]:
         """Verify the signature (raises ``StripeSignatureError``), then settle idempotently."""
@@ -229,7 +231,20 @@ class StripeWebhookHandler:
             tx.shipping_info = {}
             tx.customer_notes = None
             logger.warning("Stripe session %s: the delayed payment failed.", tx.session_id)
+            self._sessions.commit()
+            self._tell_customer(tx)
+            return
         self._sessions.commit()
+
+    def _tell_customer(self, tx: Any) -> None:
+        """Once, on the transition to FAILED; a mail problem must never make Stripe retry the event."""
+        user = self._user_loader(tx.user_id) if tx.user_id else None
+        if user is None or self._notify_failure is None:
+            return
+        try:
+            self._notify_failure(user, tx)
+        except Exception:
+            logger.warning("Stripe session %s: the payment-failed email could not be sent.", tx.session_id, exc_info=True)
 
     def _session_of_charge(self, obj: Dict[str, Any]) -> Optional[Any]:
         payment_intent = obj.get("payment_intent")
