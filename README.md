@@ -15,4 +15,4 @@ order's currency, so keep the list empty unless you need to limit the choice.
 The order shows the method the customer actually used (`Stripe · iDEAL`). Delayed methods (e.g. SEPA Direct Debit)
 settle on the `checkout.session.async_payment_succeeded` webhook, so that event must be enabled on the endpoint.
 Until then the customer is told the payment awaits bank confirmation and no order exists. If the bank refuses it
-(`checkout.session.async_payment_failed`, enable it too) the session is closed and never becomes an order.
+(`checkout.session.async_payment_failed`, enable it too) the session is closed, never becomes an order and the customer is emailed.
