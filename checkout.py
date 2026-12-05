@@ -36,12 +36,13 @@ from app.plugins.stripe.client import (
 from app.plugins.stripe.errors import StripeCheckoutError, StripeSessionForbiddenError
 from app.plugins.stripe.finalizer import (
     SIMULATED_PAYMENT_PREFIX,
+    STATUS_FAILED,
     TERMINAL_NON_COMPLETABLE_STATUSES,
     StripeOrderFinalizer,
 )
 from app.plugins.stripe.methods import method_label, paid_method_type
 from app.plugins.stripe.models import StripeCheckoutSessionORM
-from app.plugins.stripe.reconciliation import verify_paid_session
+from app.plugins.stripe.reconciliation import is_payment_pending, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository, redact_stale_pii_periodically
 from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripeSessionRequest
 from app.schemas.user import UserInternal
@@ -298,6 +299,8 @@ class StripeCheckoutService:
         if not user or not user.id:
             raise AuthenticationFailedError("Authentication required to complete the order.")
         tx = self._authorized_session(request.session_id, user)
+        if tx.status == STATUS_FAILED:
+            raise StripeCheckoutError("The payment failed. Please place the order again with another payment method.")
         if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         is_sim_record = (
@@ -320,6 +323,8 @@ class StripeCheckoutService:
                 payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
             else:
                 paid = self._retrieve(tx.session_id)
+                if is_payment_pending(paid):
+                    return {"success": True, "pending": True, "order_number": None, "currency": tx.currency, "amount": tx.amount}
                 payment_intent = verify_paid_session(paid, tx, expected_livemode=self._client.environment == "live")
             tx = self._finalizer.record_payment(tx, payment_intent)
             if not simulated:

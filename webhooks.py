@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Optional
 from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeAPIError, StripeClient, sanitize_stripe_error
 from app.plugins.stripe.errors import StripeCheckoutError
 from app.plugins.stripe.methods import method_label, paid_method_type
-from app.plugins.stripe.finalizer import TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
+from app.plugins.stripe.finalizer import STATUS_FAILED, TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
 from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
 from app.schemas.user import UserInternal
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
+FAILED_EVENT = "checkout.session.async_payment_failed"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
 CHARGE_REFUNDED = "charge.refunded"            # refunds issued outside the checkout (e.g. the Stripe Dashboard)
 DISPUTE_CREATED = "charge.dispute.created"     # chargebacks: the money is withdrawn from the balance
@@ -109,6 +110,8 @@ class StripeWebhookHandler:
             handled = self._settle(session)
         elif event_type == EXPIRED_EVENT:
             self._expire(session)
+        elif event_type == FAILED_EVENT:
+            self._fail(session)
         elif event_type == INTENT_SUCCEEDED:
             handled = self._settle_intent(session)
         elif event_type == CHARGE_REFUNDED:
@@ -214,6 +217,19 @@ class StripeWebhookHandler:
                 tx.shipping_info = {}
                 tx.customer_notes = None
             self._sessions.commit()
+
+    def _fail(self, session: Dict[str, Any]) -> None:
+        """A delayed payment was refused: nothing was taken, so the session can never become an order."""
+        tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
+        if tx is None:
+            return
+        tx = self._sessions.lock(tx)
+        if tx.status == "CREATED" and not tx.order_id:
+            tx.status = STATUS_FAILED
+            tx.shipping_info = {}
+            tx.customer_notes = None
+            logger.warning("Stripe session %s: the delayed payment failed.", tx.session_id)
+        self._sessions.commit()
 
     def _session_of_charge(self, obj: Dict[str, Any]) -> Optional[Any]:
         payment_intent = obj.get("payment_intent")

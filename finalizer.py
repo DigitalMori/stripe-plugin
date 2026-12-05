@@ -29,8 +29,9 @@ STATUS_COMPLETED = "COMPLETED"  # money taken and order created (tx.order_id is 
 STATUS_EXPIRED = "EXPIRED"
 STATUS_REFUND_PENDING = "REFUND_PENDING"
 STATUS_REFUNDED = "REFUNDED"
+STATUS_FAILED = "FAILED"        # a delayed method (e.g. SEPA debit) was refused after the customer left Checkout
 STATUS_DISPUTED = "DISPUTED"    # chargeback opened before any order existed: it must never get one
-TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_DISPUTED})
+TERMINAL_NON_COMPLETABLE_STATUSES = frozenset({STATUS_REFUNDED, STATUS_REFUND_PENDING, STATUS_EXPIRED, STATUS_FAILED, STATUS_DISPUTED})
 # Order statuses whose goods have not left the store yet: a refund/dispute can still stop fulfilment.
 UNFULFILLED_ORDER_STATUSES = frozenset({"pending", "processing"})
 SIMULATED_PAYMENT_PREFIX = "sim_pi_"

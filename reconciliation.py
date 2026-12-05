@@ -50,6 +50,11 @@ def _verify_charge_not_reversed(charge: Any, reference: str) -> None:
         raise StripeCheckoutError("The payment is disputed and cannot be completed.")
 
 
+def is_payment_pending(session: Dict[str, Any]) -> bool:
+    """The customer finished Checkout but a delayed method (e.g. SEPA debit) has not settled yet: the webhook will."""
+    return session.get("status") == "complete" and session.get("payment_status") == "unpaid"
+
+
 def verify_paid_session(session: Dict[str, Any], tx: Any, expected_livemode: Optional[bool] = None) -> str:
     """Return the PaymentIntent id when ``session`` pays the snapshot ``tx``; raise otherwise."""
     reference = getattr(tx, "session_id", "?")

@@ -69,3 +69,69 @@ def test_note_payment_method_labels_unsettled_sessions_only():
     done = SimpleNamespace(order_id=7, payment_method="Stripe")
     finalizer.note_payment_method(done, "Stripe · iDEAL")
     assert done.payment_method == "Stripe"
+
+
+# ---- delayed methods ---------------------------------------------------------------
+
+from app.plugins.stripe.errors import StripeCheckoutError
+from app.plugins.stripe.reconciliation import is_payment_pending
+from app.plugins.stripe.webhooks import StripeWebhookHandler
+import pytest
+
+
+def test_pending_means_checkout_complete_but_unpaid():
+    assert is_payment_pending({"status": "complete", "payment_status": "unpaid"})
+    assert not is_payment_pending({"status": "complete", "payment_status": "paid"})
+    assert not is_payment_pending({"status": "open", "payment_status": "unpaid"})
+
+
+def _confirm_service(session, status="CREATED"):
+    tx = SimpleNamespace(session_id="cs_1", user_id=7, status=status, order_id=None, payment_intent_id=None,
+                         currency="EUR", amount=10.0)
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    client = MagicMock(is_configured=True, environment="test")
+    client.retrieve_checkout_session.return_value = session
+    finalizer = MagicMock()
+    service = StripeCheckoutService(client, sessions, MagicMock(), MagicMock(), finalizer, "Shop", False)
+    return service, finalizer
+
+
+def _confirm(service):
+    from app.plugins.stripe.schemas import ConfirmStripeSessionRequest
+    return service.confirm_session(ConfirmStripeSessionRequest(session_id="cs_1"), SimpleNamespace(id=7))
+
+
+def test_confirm_of_a_delayed_payment_answers_pending_without_an_order():
+    service, finalizer = _confirm_service({"id": "cs_1", "status": "complete", "payment_status": "unpaid"})
+    result = _confirm(service)
+    assert result["pending"] is True and result["order_number"] is None
+    finalizer.record_payment.assert_not_called()
+    finalizer.finalize_paid_session.assert_not_called()
+
+
+def test_confirm_of_a_failed_delayed_payment_tells_the_customer():
+    service, _ = _confirm_service({}, status="FAILED")
+    with pytest.raises(StripeCheckoutError, match="failed"):
+        _confirm(service)
+
+
+def _handler(tx):
+    sessions = MagicMock()
+    sessions.get_by_session_id.return_value = tx
+    sessions.lock.side_effect = lambda t: t
+    handler = StripeWebhookHandler.__new__(StripeWebhookHandler)
+    handler._sessions = sessions
+    return handler
+
+
+def test_async_failure_closes_an_open_session_and_drops_its_personal_data():
+    tx = SimpleNamespace(session_id="cs_1", status="CREATED", order_id=None, shipping_info={"a": 1}, customer_notes="n")
+    _handler(tx)._fail({"id": "cs_1"})
+    assert tx.status == "FAILED" and tx.shipping_info == {} and tx.customer_notes is None
+
+
+def test_async_failure_never_touches_a_session_that_has_an_order():
+    tx = SimpleNamespace(session_id="cs_1", status="COMPLETED", order_id=3, shipping_info={"a": 1}, customer_notes="n")
+    _handler(tx)._fail({"id": "cs_1"})
+    assert tx.status == "COMPLETED" and tx.shipping_info == {"a": 1}
