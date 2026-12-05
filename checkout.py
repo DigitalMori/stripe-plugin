@@ -39,6 +39,7 @@ from app.plugins.stripe.finalizer import (
     TERMINAL_NON_COMPLETABLE_STATUSES,
     StripeOrderFinalizer,
 )
+from app.plugins.stripe.methods import method_label, paid_method_type
 from app.plugins.stripe.models import StripeCheckoutSessionORM
 from app.plugins.stripe.reconciliation import verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository, redact_stale_pii_periodically
@@ -155,6 +156,7 @@ class StripeCheckoutService:
         store_name: str,
         allow_simulation: bool,
         clock: Callable[[], float] = time.time,
+        methods: Optional[List[str]] = None,
     ):
         self._client = client
         self._sessions = sessions
@@ -164,6 +166,7 @@ class StripeCheckoutService:
         self._store_name = store_name or "ZenShop"
         self._allow_simulation = allow_simulation
         self._clock = clock
+        self._methods = list(methods or [])
 
     # ---- create ------------------------------------------------------------------
 
@@ -255,6 +258,8 @@ class StripeCheckoutService:
             },
             "payment_intent_data": {"metadata": {"zenshop_user_id": user.id}},
         }
+        if self._methods:  # empty: Stripe offers the methods enabled in the dashboard for this amount and country
+            params["payment_method_types"] = self._methods
         stripe_locale = _stripe_locale(getattr(request, "locale", None))
         if stripe_locale:
             params["locale"] = stripe_locale
@@ -314,10 +319,11 @@ class StripeCheckoutService:
                 self._revalidate(tx, user)
                 payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
             else:
-                payment_intent = verify_paid_session(
-                    self._retrieve(tx.session_id), tx, expected_livemode=self._client.environment == "live",
-                )
+                paid = self._retrieve(tx.session_id)
+                payment_intent = verify_paid_session(paid, tx, expected_livemode=self._client.environment == "live")
             tx = self._finalizer.record_payment(tx, payment_intent)
+            if not simulated:
+                self._finalizer.note_payment_method(tx, method_label(paid_method_type(paid)))
 
         order = self._finalizer.finalize_paid_session(tx, user)
         simulated = tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX)

@@ -90,6 +90,13 @@ class StripePlugin(BasePlugin):
                 "default": "",
                 "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created."),
             },
+            {
+                "key": "stripe_payment_methods",
+                "label": N_("Allowed payment methods"),
+                "type": "text",
+                "default": "",
+                "description": N_("Optional. Comma-separated Stripe method ids to offer (e.g. card,ideal,bancontact,sepa_debit,klarna). Leave empty to offer every method enabled in your Stripe Dashboard (Settings > Payment methods) for the order's amount and country."),
+            },
         ]
 
     def get_custom_layout_widgets(self) -> List[Dict[str, Any]]:
