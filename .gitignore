@@ -4,3 +4,6 @@ graphify-out/
 # Python bytecode: build artefacts, never versioned
 __pycache__/
 *.py[cod]
+
+# Security assessments: private, never published with the plugin
+reports/
