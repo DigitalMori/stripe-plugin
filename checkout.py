@@ -36,11 +36,13 @@ from app.plugins.stripe.client import (
 from app.plugins.stripe.errors import StripeCheckoutError, StripeSessionForbiddenError
 from app.plugins.stripe.finalizer import (
     SIMULATED_PAYMENT_PREFIX,
+    STATUS_FAILED,
     TERMINAL_NON_COMPLETABLE_STATUSES,
     StripeOrderFinalizer,
 )
+from app.plugins.stripe.methods import method_label, paid_method_type
 from app.plugins.stripe.models import StripeCheckoutSessionORM
-from app.plugins.stripe.reconciliation import verify_paid_session
+from app.plugins.stripe.reconciliation import is_payment_authorized, is_payment_pending, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository, redact_stale_pii_periodically
 from app.plugins.stripe.schemas import ConfirmStripeSessionRequest, CreateStripeSessionRequest
 from app.schemas.user import UserInternal
@@ -155,6 +157,8 @@ class StripeCheckoutService:
         store_name: str,
         allow_simulation: bool,
         clock: Callable[[], float] = time.time,
+        methods: Optional[List[str]] = None,
+        capture_on_shipment: bool = False,
     ):
         self._client = client
         self._sessions = sessions
@@ -164,6 +168,8 @@ class StripeCheckoutService:
         self._store_name = store_name or "ZenShop"
         self._allow_simulation = allow_simulation
         self._clock = clock
+        self._methods = list(methods or [])
+        self._capture_on_shipment = capture_on_shipment
 
     # ---- create ------------------------------------------------------------------
 
@@ -255,6 +261,10 @@ class StripeCheckoutService:
             },
             "payment_intent_data": {"metadata": {"zenshop_user_id": user.id}},
         }
+        if self._capture_on_shipment:  # the card is only authorized; the order's shipment captures it
+            params["payment_intent_data"]["capture_method"] = "manual"
+        if self._methods:  # empty: Stripe offers the methods enabled in the dashboard for this amount and country
+            params["payment_method_types"] = self._methods
         stripe_locale = _stripe_locale(getattr(request, "locale", None))
         if stripe_locale:
             params["locale"] = stripe_locale
@@ -268,6 +278,7 @@ class StripeCheckoutService:
             "discount_codes": request.discount_codes or [],
             "customer_notes": request.customer_notes or "",
             "wallet": request.wallet,
+            "capture_on_shipment": self._capture_on_shipment,
             "success_url": success_url,
             "cancel_url": cancel_url,
             "bucket": bucket,
@@ -293,6 +304,8 @@ class StripeCheckoutService:
         if not user or not user.id:
             raise AuthenticationFailedError("Authentication required to complete the order.")
         tx = self._authorized_session(request.session_id, user)
+        if tx.status == STATUS_FAILED:
+            raise StripeCheckoutError("The payment failed. Please place the order again with another payment method.")
         if tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             raise StripeCheckoutError("This payment session has already been refunded or expired and cannot be completed.")
         is_sim_record = (
@@ -314,10 +327,13 @@ class StripeCheckoutService:
                 self._revalidate(tx, user)
                 payment_intent = f"{SIMULATED_PAYMENT_PREFIX}{tx.session_id}"
             else:
-                payment_intent = verify_paid_session(
-                    self._retrieve(tx.session_id), tx, expected_livemode=self._client.environment == "live",
-                )
-            tx = self._finalizer.record_payment(tx, payment_intent)
+                paid = self._retrieve(tx.session_id)
+                if is_payment_pending(paid):
+                    return {"success": True, "pending": True, "order_number": None, "currency": tx.currency, "amount": tx.amount}
+                payment_intent = verify_paid_session(paid, tx, expected_livemode=self._client.environment == "live")
+            tx = self._finalizer.record_payment(tx, payment_intent, **({"authorized": True} if not simulated and is_payment_authorized(paid) else {}))
+            if not simulated:
+                self._finalizer.note_payment_method(tx, method_label(paid_method_type(paid)))
 
         order = self._finalizer.finalize_paid_session(tx, user)
         simulated = tx.payment_intent_id.startswith(SIMULATED_PAYMENT_PREFIX)

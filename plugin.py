@@ -88,7 +88,21 @@ class StripePlugin(BasePlugin):
                 "label": N_("Stripe Webhook Signing Secret"),
                 "type": "password",
                 "default": "",
-                "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created."),
+                "description": N_("Signing secret (whsec_...) of the endpoint /api/v1/plugins/stripe/webhook, listening to checkout.session.completed, checkout.session.async_payment_succeeded, checkout.session.async_payment_failed, checkout.session.expired, payment_intent.succeeded, charge.refunded and charge.dispute.created."),
+            },
+            {
+                "key": "stripe_capture_on_shipment",
+                "label": N_("Capture the payment when the order ships"),
+                "type": "boolean",
+                "default": False,
+                "description": N_("Off: the card is charged at checkout. On: the card is only authorized and the order's shipment takes the money (cancelling the order releases it). A card authorization lasts about 7 days: capture fails after that and the customer has to pay again. Only methods that support it are offered at checkout."),
+            },
+            {
+                "key": "stripe_payment_methods",
+                "label": N_("Allowed payment methods"),
+                "type": "text",
+                "default": "",
+                "description": N_("Optional. Comma-separated Stripe method ids to offer (e.g. card,ideal,bancontact,sepa_debit,klarna). Leave empty to offer every method enabled in your Stripe Dashboard (Settings > Payment methods) for the order's amount and country."),
             },
         ]
 
@@ -122,6 +136,30 @@ class StripePlugin(BasePlugin):
         """Stripe orders require a verified server-side capture flow before placement."""
         return [PaymentMethodRule(aliases=("stripe",), match_substring=True, requires_verified_capture=True)]
 
+    def get_refund_gateway(self, session: Session) -> Optional[Any]:
+        """Refunds of the orders Stripe took (core contract ``RefundGatewayProvider``); None until configured."""
+        from app.plugins.stripe.client import stripe_client_from_settings
+        from app.plugins.stripe.refunds import StripeRefundGateway
+        from app.plugins.stripe.repository import StripeSessionRepository
+        from app.repositories.settings import SettingsRepository
+
+        client = stripe_client_from_settings(SettingsRepository(session).get_settings())
+        return StripeRefundGateway(client, StripeSessionRepository(session)) if client.is_configured else None
+
+    def get_capture_gateway(self, session: Session) -> Optional[Any]:
+        """Capture and release of the authorized payments (core contract ``PaymentCaptureProvider``).
+
+        Available whenever Stripe is configured, even with the setting off: an authorization taken earlier
+        must still be captured or released.
+        """
+        from app.plugins.stripe.captures import StripeCaptureGateway
+        from app.plugins.stripe.client import stripe_client_from_settings
+        from app.plugins.stripe.repository import StripeSessionRepository
+        from app.repositories.settings import SettingsRepository
+
+        client = stripe_client_from_settings(SettingsRepository(session).get_settings())
+        return StripeCaptureGateway(client, StripeSessionRepository(session)) if client.is_configured else None
+
     def on_enable(self, session: Session) -> None:
         pass
 
@@ -151,6 +189,9 @@ class StripePlugin(BasePlugin):
             f"Stripe payment {tx.payment_intent_id or tx.session_id} ({tx.status}) has no order and must be completed or refunded first"
             for tx in repo.unsettled()
         ]
+        held = len(repo.awaiting_capture())
+        if held:
+            reasons.append(f"{held} Stripe payment(s) are only authorized: their orders must ship (capture) or be cancelled (release) first")
         in_progress = len(repo.in_progress())
         if in_progress:
             reasons.append(f"{in_progress} Stripe payment(s) started in the last hours may still be completed by the customer")

@@ -31,6 +31,14 @@
                         localStorage.removeItem('zenshop_cart');
                         localStorage.removeItem('zenshop_discount_codes');
                         window.dispatchEvent(new Event('zenshop:cart-updated'));
+                        if (data.pending) {
+                            // A delayed method (e.g. SEPA debit): the order is created when the bank confirms the payment.
+                            if (typeof showStorefrontToast === 'function') {
+                                showStorefrontToast({{ _('Payment received and awaiting bank confirmation. Your order will appear in your account as soon as the payment clears.') | tojson }}, true);
+                            }
+                            setTimeout(() => { window.location.href = '/profile'; }, 4000);
+                            return;
+                        }
                         if (typeof showStorefrontToast === 'function') {
                             showStorefrontToast(`${data.payment_method || 'Stripe'}: ${ {{ _('Order') | tojson }} } ${data.order_number} ${ {{ _('paid and confirmed successfully!') | tojson }} }`, true);
                         }

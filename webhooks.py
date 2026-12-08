@@ -14,8 +14,9 @@ from typing import Any, Callable, Dict, Optional
 
 from app.plugins.stripe.client import WEBHOOK_TOLERANCE_SECONDS, StripeAPIError, StripeClient, sanitize_stripe_error
 from app.plugins.stripe.errors import StripeCheckoutError
-from app.plugins.stripe.finalizer import TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
-from app.plugins.stripe.reconciliation import verify_paid_intent, verify_paid_session
+from app.plugins.stripe.methods import method_label, paid_method_type
+from app.plugins.stripe.finalizer import STATUS_FAILED, TERMINAL_NON_COMPLETABLE_STATUSES, StripeOrderFinalizer
+from app.plugins.stripe.reconciliation import is_payment_authorized, verify_paid_intent, verify_paid_session
 from app.plugins.stripe.repository import StripeSessionRepository
 from app.schemas.user import UserInternal
 
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 PAID_EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 EXPIRED_EVENT = "checkout.session.expired"
+FAILED_EVENT = "checkout.session.async_payment_failed"
 INTENT_SUCCEEDED = "payment_intent.succeeded"  # wallet payments (Google Pay) charged without a Checkout Session
 CHARGE_REFUNDED = "charge.refunded"            # refunds issued outside the checkout (e.g. the Stripe Dashboard)
 DISPUTE_CREATED = "charge.dispute.created"     # chargebacks: the money is withdrawn from the balance
@@ -81,11 +83,13 @@ class StripeWebhookHandler:
         sessions: StripeSessionRepository,
         finalizer: StripeOrderFinalizer,
         user_loader: Callable[[int], Optional[UserInternal]],
+        notify_failure: Optional[Callable[[UserInternal, Any], None]] = None,
     ):
         self._client = client
         self._sessions = sessions
         self._finalizer = finalizer
         self._user_loader = user_loader
+        self._notify_failure = notify_failure
 
     def handle(self, payload: bytes, signature_header: str) -> Dict[str, Any]:
         """Verify the signature (raises ``StripeSignatureError``), then settle idempotently."""
@@ -105,9 +109,11 @@ class StripeWebhookHandler:
         session = ((event.get("data") or {}).get("object")) or {}
         handled = True
         if event_type in PAID_EVENTS:
-            handled = self._settle(session)
+            handled = self._settle(session, event_type)
         elif event_type == EXPIRED_EVENT:
             self._expire(session)
+        elif event_type == FAILED_EVENT:
+            self._fail(session)
         elif event_type == INTENT_SUCCEEDED:
             handled = self._settle_intent(session)
         elif event_type == CHARGE_REFUNDED:
@@ -119,18 +125,21 @@ class StripeWebhookHandler:
             return {"status": "success", "event_type": event_type}
         return {"status": "retry", "event_type": event_type}
 
-    def _settle(self, session: Dict[str, Any]) -> bool:
+    def _settle(self, session: Dict[str, Any], event_type: str = "") -> bool:
         tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
         if tx is None:
             logger.warning("Stripe webhook for unknown checkout session %s", session.get("id"))
             return True
         if tx.order_id or tx.status in TERMINAL_NON_COMPLETABLE_STATUSES:
             return True  # already settled or terminal (refunded/expired)
-        if session.get("payment_status") != "paid":
+        paid = session.get("payment_status") == "paid"
+        if not paid and event_type != PAID_EVENTS[0]:
             return True  # async methods (e.g. SEPA) settle on async_payment_succeeded
         current = self._current("checkout session", tx.session_id, self._client.retrieve_checkout_session)
         if current is None:
             return False  # Stripe unreachable: never settle on the event snapshot, let Stripe retry
+        if not paid and not is_payment_authorized(current):
+            return True  # a delayed method: async_payment_succeeded settles it
         try:
             payment_intent = verify_paid_session(current, tx, expected_livemode=self._client.environment == "live")
         except StripeCheckoutError:
@@ -138,7 +147,8 @@ class StripeWebhookHandler:
             # owner, refund, dispute or not paid at all): money may be held with no order and no refund.
             logger.critical("Stripe session %s was notified as paid but does not reconcile with the snapshot: no order created. Manual review required.", tx.session_id)
             return True
-        tx = self._finalizer.record_payment(tx, payment_intent)
+        tx = self._finalizer.record_payment(tx, payment_intent, **({"authorized": True} if is_payment_authorized(current) else {}))
+        self._finalizer.note_payment_method(tx, method_label(paid_method_type(current)))
         user = self._user_loader(tx.user_id) if tx.user_id else None
         if user is None:
             logger.error("Stripe session %s paid but its owner cannot be resolved; order left for manual review.", tx.session_id)
@@ -212,6 +222,32 @@ class StripeWebhookHandler:
                 tx.shipping_info = {}
                 tx.customer_notes = None
             self._sessions.commit()
+
+    def _fail(self, session: Dict[str, Any]) -> None:
+        """A delayed payment was refused: nothing was taken, so the session can never become an order."""
+        tx = self._sessions.get_by_session_id(str(session.get("id") or ""))
+        if tx is None:
+            return
+        tx = self._sessions.lock(tx)
+        if tx.status == "CREATED" and not tx.order_id:
+            tx.status = STATUS_FAILED
+            tx.shipping_info = {}
+            tx.customer_notes = None
+            logger.warning("Stripe session %s: the delayed payment failed.", tx.session_id)
+            self._sessions.commit()
+            self._tell_customer(tx)
+            return
+        self._sessions.commit()
+
+    def _tell_customer(self, tx: Any) -> None:
+        """Once, on the transition to FAILED; a mail problem must never make Stripe retry the event."""
+        user = self._user_loader(tx.user_id) if tx.user_id else None
+        if user is None or self._notify_failure is None:
+            return
+        try:
+            self._notify_failure(user, tx)
+        except Exception:
+            logger.warning("Stripe session %s: the payment-failed email could not be sent.", tx.session_id, exc_info=True)
 
     def _session_of_charge(self, obj: Dict[str, Any]) -> Optional[Any]:
         payment_intent = obj.get("payment_intent")

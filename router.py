@@ -12,6 +12,8 @@ from app.core.config import settings
 from app.core.permissions import get_storefront_user
 from app.core.rate_limit import checkout_limiter
 from app.db.session import get_db
+from app.plugins.stripe.failure_mail import PaymentFailedMailer
+from app.plugins.stripe.methods import SETTING_KEY, capture_on_shipment_enabled, parse_methods
 from app.plugins.stripe.checkout import SingleCurrencyChargeQuoter, StripeCheckoutService
 from app.plugins.stripe.client import StripeClient, StripeSignatureError, stripe_client_from_settings
 from app.plugins.stripe.finalizer import IOrderPlacement, StripeOrderFinalizer
@@ -85,6 +87,8 @@ def get_stripe_checkout_service(
         finalizer=finalizer,
         store_name=getattr(store_settings, "store_name", "") or "ZenShop",
         allow_simulation=_simulation_allowed(settings),
+        methods=parse_methods((getattr(store_settings, "extra_settings", None) or {}).get(SETTING_KEY)),
+        capture_on_shipment=capture_on_shipment_enabled(getattr(store_settings, "extra_settings", None)),
     )
 
 
@@ -92,6 +96,7 @@ def get_stripe_webhook_handler(
     client: StripeClient = Depends(get_stripe_client),
     db: Session = Depends(get_db),
     finalizer: StripeOrderFinalizer = Depends(get_stripe_order_finalizer),
+    store_settings: IStoreSettingsProvider = Depends(get_store_settings_provider),
 ) -> StripeWebhookHandler:
     users = UserRepository(db)
 
@@ -99,7 +104,21 @@ def get_stripe_webhook_handler(
         user = users.get(user_id)
         return UserMapperService.orm_to_internal(user) if user else None
 
-    return StripeWebhookHandler(client=client, sessions=StripeSessionRepository(db), finalizer=finalizer, user_loader=load_user)
+    def notify_failure(user: UserInternal, tx: Any) -> None:
+        import app.services.email as email_module
+        from app.services.email.models import EmailMessage
+
+        store = store_settings.get_or_create_settings()
+        mailer = PaymentFailedMailer(
+            deliver=email_module.get_email_service(db=db).send, message_factory=EmailMessage,
+            base_url=str(settings.PUBLIC_BASE_URL), store_name=getattr(store, "store_name", "") or "",
+        )
+        mailer.send(user.email, user.first_name or "", float(tx.amount), tx.currency, getattr(user, "language", None))
+
+    return StripeWebhookHandler(
+        client=client, sessions=StripeSessionRepository(db), finalizer=finalizer, user_loader=load_user,
+        notify_failure=notify_failure,
+    )
 
 
 def _same_origin_url(request: Request, candidate: Optional[str], default_path: str) -> str:
